@@ -2759,6 +2759,7 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
+          pullRequestLinking: input.mcpServers?.[CLAUDE_T3_MCP_SERVER] !== undefined,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined

@@ -683,6 +683,17 @@ export const layerWithOptions = (
       const isMcpCredentialReserved = (threadId: ThreadId, mcpCredentialId: string) =>
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
       const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
+      // Unreadable settings keep T3 Code's tools, as before the setting existed.
+      const t3ToolsDisabled = (providerInstanceId: ProviderInstanceId) =>
+        Option.isNone(serverSettings)
+          ? Effect.succeed(false)
+          : serverSettings.value.getSettings.pipe(
+              Effect.map(
+                (settings) =>
+                  settings.providerInstances[providerInstanceId]?.disableT3Tools === true,
+              ),
+              Effect.orElseSucceed(() => false),
+            );
       /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */
       const prepareMcpSession = (
         threadId: ThreadId,
@@ -695,6 +706,11 @@ export const layerWithOptions = (
           : mcpPrepareLock.withLock(
               threadId,
               Effect.gen(function* () {
+                if (yield* t3ToolsDisabled(providerInstanceId)) {
+                  yield* mcpSessionRegistry.revokeThread(threadId);
+                  yield* mcpSessions.clear(threadId);
+                  return { mcpCredentialId: undefined, issued: false };
+                }
                 // Live providers build MCP clients once; reuse credentials across workspace handoffs.
                 const {
                   browser: browserToolsAvailable,

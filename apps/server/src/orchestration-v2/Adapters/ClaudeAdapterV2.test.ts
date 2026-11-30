@@ -1055,6 +1055,14 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
     assert.isFalse(feedback(false, "auto"));
   });
 
+  it("gives the pull request linking block only to a session with T3 tools", () => {
+    assert.include(append({ mcp: true, deviceToolsAvailable: false }), "<pull_request_linking>");
+    assert.notInclude(
+      append({ mcp: false, deviceToolsAvailable: false }),
+      "<pull_request_linking>",
+    );
+  });
+
   it("gives native subagents the device block only in a session with device access", async () => {
     // Subagents start from their task prompt, not the parent's system prompt.
     const subagentContext = (input: Parameters<typeof options>[0]) =>

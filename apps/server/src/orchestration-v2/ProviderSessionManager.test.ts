@@ -892,6 +892,7 @@ function runBrowserAccessScenario(input: {
   readonly settingsUnreadable?: boolean;
   readonly mcpServers?: ServerSettingsType["mcpServers"];
   readonly projectMcpServers?: McpServerProjectOverrides;
+  readonly providerInstances?: ServerSettingsType["providerInstances"];
 }) {
   return Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -948,6 +949,9 @@ function runBrowserAccessScenario(input: {
             ServerSettings.layerTest({
               enableAgentBrowserAccess: input.enableAgentBrowserAccess,
               ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+              ...(input.providerInstances === undefined
+                ? {}
+                : { providerInstances: input.providerInstances }),
               ...(input.enableAgentDeviceAccess === undefined
                 ? {}
                 : { enableAgentDeviceAccess: input.enableAgentDeviceAccess }),
@@ -2913,6 +2917,40 @@ it.effect("ProviderSessionManagerV2 honors a project browser-access opt-out", ()
     });
     assert.isDefined(captured);
     assert.equal(captured?.browserToolsAvailable, false);
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 opens an instance with T3 Code tools off without MCP", () =>
+  Effect.gen(function* () {
+    const captured = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: true,
+      projectOverride: true,
+      mcpServers: {
+        docs: {
+          enabled: true,
+          transport: { type: "stdio", command: "docs-mcp", args: [], env: [] },
+        },
+      },
+      providerInstances: {
+        [modelSelection.instanceId]: { driver: CODEX_DRIVER, disableT3Tools: true },
+      },
+    });
+    assert.isUndefined(captured);
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 keeps T3 Code tools when another instance turns them off", () =>
+  Effect.gen(function* () {
+    const captured = yield* runBrowserAccessScenario({
+      enableAgentBrowserAccess: true,
+      projectOverride: true,
+      providerInstances: {
+        [modelSelection.instanceId]: { driver: CODEX_DRIVER, disableT3Tools: false },
+        [ProviderInstanceId.make("codex_work")]: { driver: CODEX_DRIVER, disableT3Tools: true },
+      },
+    });
+    assert.isDefined(captured);
+    assert.equal(captured?.browserToolsAvailable, true);
   }),
 );
 

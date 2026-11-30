@@ -1002,6 +1002,11 @@ export function ProviderInstanceCard({
   const updateUsageAccess = (allowed: boolean) =>
     onUpdate({ ...instance, usageAccess: allowed ? "allowed" : "denied" });
 
+  const updateDisableT3Tools = (disabled: boolean) => {
+    const { disableT3Tools: _omit, ...rest } = instance;
+    onUpdate(disabled ? { ...rest, disableT3Tools: true } : rest);
+  };
+
   const updateAccentColor = (value: string) => {
     const normalized = normalizeProviderAccentColor(value);
     const { accentColor: _omit, ...rest } = instance;
@@ -1467,6 +1472,20 @@ export function ProviderInstanceCard({
             }
           />
         ) : null}
+        <SettingsRow
+          title={gt("Turn off T3 Code tools")}
+          description={gt(
+            "Sessions on this instance get no T3 Code instructions, tools, MCP servers or skill settings.",
+          )}
+          control={
+            <Switch
+              checked={instance.disableT3Tools === true}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateDisableT3Tools(Boolean(checked))}
+              aria-label={gt("Turn off T3 Code tools for {provider}", { provider: displayName })}
+            />
+          }
+        />
       </SettingsSection>
 
       {setup || environmentFields.length > 0 ? (

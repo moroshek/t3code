@@ -77,3 +77,12 @@ A server with a command or URL is added to the project, replacing an environment
 name. One with only `"enabled"` switches an environment server off or on for the project. Under
 `disabledSkills`, `true` hides a skill in the project and `false` brings back one the environment
 hides.
+
+## Without T3 Code's tools
+
+Turn on **Turn off T3 Code tools** on a provider instance in **Settings → Providers** to run its
+agents on their own config alone. That instance's sessions then get no T3 Code tools
+(delegation, threads, previews, devices, pull requests), none of the instructions for them, and
+none of the MCP servers or skill settings above. In `settings.json` it is
+`"disableT3Tools": true` on the instance under `providerInstances`. Changing it restarts the
+instance's sessions.
