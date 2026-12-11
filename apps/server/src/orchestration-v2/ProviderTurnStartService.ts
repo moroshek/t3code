@@ -260,6 +260,7 @@ const PROMPT_REFUSAL_TAGS = [
   "ClaudeAppendSystemPromptMissingValueError",
   "ClaudeSettingsLaunchArgError",
   "ClaudeMcpRegistrationTimeoutError",
+  "CodexThreadRoleError",
 ] as const;
 
 const refusedBeforePrompt = (error: unknown): boolean =>
@@ -288,6 +289,7 @@ const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 
 const nativeSessionLoadFailed = (error: unknown): boolean =>
   (isAcpRequestError(error) && NATIVE_SESSION_LOAD_METHODS.has(error.method)) ||
+  (isProviderAdapterProtocolError(error) && error.reason === "native_thread_refresh_required") ||
   (Predicate.hasProperty(error, "cause") && nativeSessionLoadFailed(error.cause));
 
 /**
@@ -1826,7 +1828,12 @@ export const layer: Layer.Layer<
               }),
             );
             if (forked._tag === "Success") return forked.success;
-            if (input.willRetry === true) return yield* forked.failure;
+            if (refusedBeforePrompt(forked.failure)) {
+              return yield* loadFromProvider(Effect.fail(forked.failure));
+            }
+            if (input.willRetry === true && !nativeSessionLoadFailed(forked.failure)) {
+              return yield* forked.failure;
+            }
             if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
             // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
             yield* Effect.logWarning("Starting a native fork in a fresh native session", {
@@ -2121,7 +2128,8 @@ export const layer: Layer.Layer<
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            outcomeUnknown(resumed.failure))
+            outcomeUnknown(resumed.failure) ||
+            refusedBeforePrompt(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }

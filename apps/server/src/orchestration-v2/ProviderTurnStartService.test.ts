@@ -48,6 +48,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { CodexThreadRoleError } from "../provider/CodexThreadRoles.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -3540,6 +3541,108 @@ effectIt.effect("fails the run instead of replacing a native thread another clie
       },
     ]);
   }),
+);
+
+effectIt.effect(
+  "fails the run without abandoning the native thread when resume fails with CodexThreadRoleError",
+  () =>
+    Effect.gen(function* () {
+      const message = "The configured Codex thread role file is unreadable or empty.";
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        resumeFailure: new ProviderAdapter.ProviderAdapterResumeThreadError({
+          driver: ProviderDriverKind.make("codex"),
+          providerSessionId: ProviderSessionId.make("resume-provider-session"),
+          providerThreadId: ProviderThreadId.make("new-provider-thread"),
+          cause: new CodexThreadRoleError({ message }),
+        }),
+      });
+
+      yield* harness.start;
+
+      expect(harness.fallbackEnsureThread).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      const projection = harness.projection();
+      expect(projection.providerThreads.at(-1)?.nativeThreadRef?.nativeId).toBe(
+        "native-resume-thread",
+      );
+      expect(projection.providerThreads.at(-1)?.status).not.toBe("error");
+      expect(projection.contextHandoffs).toEqual([]);
+      expect(projection.runs.at(-1)).toMatchObject({ status: "failed", startedAt: null });
+      expect(projection.turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Provider turn failed to start",
+          failure: { class: "provider_error", message },
+        },
+      ]);
+    }),
+);
+
+effectIt.effect(
+  "falls back to portable fork history on the first attempt when a bound Codex role requires replacement",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue on fork",
+        sideChat: { contextRun: "current", nativeForkFrom: "idle", sourceBoundary: "native" },
+      });
+      harness.forkThread.mockImplementation(() =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterForkThreadError({
+            driver: ProviderDriverKind.make("codex"),
+            providerThreadId: ProviderThreadId.make("side-chat-parent-provider-thread"),
+            cause: new ProviderAdapter.ProviderAdapterProtocolError({
+              driver: ProviderDriverKind.make("codex"),
+              reason: "native_thread_refresh_required",
+              detail: "a Codex thread role requires portable fork history",
+            }),
+          }),
+        ),
+      );
+
+      yield* harness.startWithRetry;
+
+      expect(harness.forkThread).toHaveBeenCalledTimes(1);
+      expect(harness.projection().contextTransfers).toMatchObject([
+        { id: "side-chat-fork", status: "resolved_portable" },
+      ]);
+      expect(harness.startTurn.mock.calls[0]?.[0].message.text).toContain("PARENT_HISTORY");
+    }),
+);
+
+effectIt.effect(
+  "fails a native fork cleanly without portable fallback when role loading fails",
+  () =>
+    Effect.gen(function* () {
+      const message = "The configured Codex thread role file is unreadable or empty.";
+      const harness = makeLocalCommandHarness({
+        text: "Continue on fork",
+        sideChat: { contextRun: "current", nativeForkFrom: "idle", sourceBoundary: "native" },
+      });
+      harness.forkThread.mockImplementation(() =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterForkThreadError({
+            driver: ProviderDriverKind.make("codex"),
+            providerThreadId: ProviderThreadId.make("side-chat-parent-provider-thread"),
+            cause: new CodexThreadRoleError({ message }),
+          }),
+        ),
+      );
+
+      yield* harness.start;
+
+      expect(harness.forkThread).toHaveBeenCalledTimes(1);
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)).toMatchObject({ status: "failed", startedAt: null });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Provider turn failed to start",
+          failure: { class: "provider_error", message },
+        },
+      ]);
+    }),
 );
 
 effectIt.effect("does not mistake a failed state read for a superseded run", () =>

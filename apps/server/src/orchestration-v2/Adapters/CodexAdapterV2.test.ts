@@ -388,7 +388,10 @@ describe("CodexAdapterV2 native protocol logging", () => {
             payload: {
               id: requestId,
               method: "thread/start",
-              params: { config: { "shell_environment_policy.set.T3CODE_THREAD_ID": appThreadId } },
+              params: {
+                developerInstructions: "synthetic standing role text",
+                config: { "shell_environment_policy.set.T3CODE_THREAD_ID": appThreadId },
+              },
             },
           });
           yield* protocolLogger({
@@ -412,11 +415,29 @@ describe("CodexAdapterV2 native protocol logging", () => {
       yield* protocolLogger({
         direction: "incoming",
         stage: "decoded",
+        payload: {
+          method: "thread/settings/updated",
+          params: {
+            threadId: "native-1",
+            threadSettings: {
+              collaborationMode: {
+                mode: "default",
+                settings: { developer_instructions: "synthetic standing role snake_case text" },
+              },
+            },
+          },
+        },
+      });
+      yield* protocolLogger({
+        direction: "incoming",
+        stage: "decoded",
         payload: { id: 4, result: { userAgent: "codex/1.0.0" } },
       });
+      assert.notInclude(JSON.stringify(writes), "synthetic standing role text");
+      assert.notInclude(JSON.stringify(writes), "synthetic standing role snake_case text");
       assert.deepEqual(
         writes.splice(0).map((write) => write.threadId),
-        ["thread-1", "thread-1", "thread-2", "thread-2", "thread-2", "thread-2", null],
+        ["thread-1", "thread-1", "thread-2", "thread-2", "thread-2", "thread-2", "thread-1", null],
       );
 
       yield* protocolLogger({
@@ -3347,6 +3368,294 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "isolates native roles by app thread and instance across Codex lifecycle boundaries",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-role-" });
+        const bindings = dir + "/roles.json";
+        const roleFile = dir + "/standing.md";
+        const targetRoleFile = dir + "/target.md";
+        const threadId = ThreadId.make("thread-standing-role");
+        const siblingId = ThreadId.make("thread-standing-sibling");
+        const targetThreadId = ThreadId.make("thread-standing-fork");
+        const delegatedThreadId = IdAllocator.derive.delegatedTaskThread({
+          commandId: CommandId.make("standing-delegation"),
+        });
+        const instanceId = CODEX_TEST_MODEL_SELECTION.instanceId;
+        const originalRole = "Synthetic standing role A";
+        const replacementRole = "Synthetic standing role B";
+        const targetRole = "Synthetic standing role for the destination";
+        yield* fs.writeFileString(roleFile, originalRole);
+        yield* fs.writeFileString(targetRoleFile, targetRole);
+        yield* fs.writeFileString(
+          bindings,
+          JSON.stringify([
+            { threadId, instanceId, roleFile },
+            { threadId: targetThreadId, instanceId, roleFile: targetRoleFile },
+            { threadId: delegatedThreadId, instanceId, roleFile },
+          ]),
+        );
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-standing-role"),
+          threadId,
+          providerSessionId: "session-standing-role",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer synthetic-role-test",
+          browserToolsAvailable: true,
+        });
+
+        const preamble = codexReplayPreamble({
+          nativeThreadId: "native-role",
+          nativeTurnId: "native-turn",
+          prompt: "fixture",
+        });
+        const initial = preamble[1]?.type === "emit_inbound" ? preamble[1].frame : undefined;
+        const startResponse = preamble[4]?.type === "emit_inbound" ? preamble[4].frame : undefined;
+        if (
+          !Predicate.hasProperty(initial, "result") ||
+          !Predicate.hasProperty(startResponse, "result") ||
+          !Predicate.hasProperty(startResponse.result, "thread") ||
+          !Predicate.isObject(startResponse.result.thread)
+        ) {
+          return yield* Effect.die("Missing fake Codex protocol fixtures");
+        }
+        const threadStartResult = startResponse.result;
+        const nativeThread = startResponse.result.thread;
+        const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+        let startCount = 0;
+        let turnCount = 0;
+        const openClient = Effect.gen(function* () {
+          const frames = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+          return yield* CodexClient.make(
+            Stdio.make({
+              args: Effect.succeed([]),
+              stdin: Stream.fromQueue(frames),
+              stdout: () =>
+                Sink.forEach((chunk: string | Uint8Array) =>
+                  Effect.gen(function* () {
+                    const {
+                      id,
+                      method,
+                      params = {},
+                    } = JSON.parse(
+                      typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                    ) as { id?: number; method: string; params?: Record<string, unknown> };
+                    if (id === undefined) return;
+                    requests.push({ method, params });
+                    let result: unknown;
+                    switch (method) {
+                      case "initialize":
+                        result = initial.result;
+                        break;
+                      case "thread/start":
+                      case "thread/fork":
+                        result = {
+                          ...threadStartResult,
+                          thread: { ...nativeThread, id: `native-${++startCount}` },
+                        };
+                        break;
+                      case "thread/resume":
+                        result = { thread: { id: params.threadId, updatedAt: 1782622441 } };
+                        break;
+                      case "config/read":
+                        result = { config: {}, origins: {} };
+                        break;
+                      case "turn/start":
+                        result = {
+                          turn: makeCodexReplayTurn({
+                            id: `native-turn-${++turnCount}`,
+                            status: "inProgress",
+                          }),
+                        };
+                        break;
+                      default:
+                        result = {};
+                    }
+                    yield* Queue.offer(
+                      frames,
+                      new TextEncoder().encode(JSON.stringify({ id, result }) + "\n"),
+                    );
+                  }),
+                ),
+              stderr: () => Sink.drain,
+            }),
+            {},
+            Effect.never,
+          );
+        });
+        const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig("standing-role");
+        const adapterOptions = {
+          settings: DEFAULT_CODEX_SETTINGS,
+          environment: {},
+          clientFactory: { open: () => openClient },
+          digest: yield* Digest.Digest,
+          fileSystem: fs,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          serverConfig: { ...serverConfig, codexThreadRolesFile: bindings },
+        };
+        const open = Effect.fnUntraced(function* (selectedInstanceId: ProviderInstanceId) {
+          const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+            ...adapterOptions,
+            instanceId: selectedInstanceId,
+          });
+          const selection = { ...CODEX_TEST_MODEL_SELECTION, instanceId: selectedInstanceId };
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(
+              `session-standing-role-${selectedInstanceId}`,
+            ),
+            modelSelection: selection,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          return {
+            runtime,
+            start: (id: ThreadId) =>
+              runtime.ensureThread({
+                threadId: id,
+                modelSelection: selection,
+                runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+              }),
+          };
+        });
+        const primary = yield* open(instanceId);
+        const lastParams = (method: string) =>
+          requests.findLast((request) => request.method === method)?.params;
+        const bound = yield* primary.start(threadId);
+        assert.match(bound.nativeMetadata?.codexRoleDigest ?? "", /^[a-f0-9]{64}$/);
+        assert.include(lastParams("thread/start"), { developerInstructions: originalRole });
+        assert.notProperty(lastParams("thread/start"), "baseInstructions");
+        assert.include(lastParams("thread/start")?.config, {
+          "agents.enabled": false,
+          "features.multi_agent": false,
+          "features.multi_agent_v2": false,
+        });
+        assert.deepEqual(
+          (
+            lastParams("thread/start")?.config as Record<string, { enabled_tools?: Array<string> }>
+          )?.["mcp_servers.t3-code-direct"]?.enabled_tools,
+          ["t3_thread_wait", "delegate_task"],
+        );
+        const sibling = yield* primary.start(siblingId);
+        assert.notProperty(lastParams("thread/start"), "developerInstructions");
+        assert.notProperty(lastParams("thread/start")?.config, "features.multi_agent");
+        assert.notProperty(lastParams("thread/start")?.config, "agents.enabled");
+        yield* primary.start(delegatedThreadId);
+        assert.include(lastParams("thread/start"), { threadSource: "subagent" });
+        assert.notProperty(lastParams("thread/start"), "developerInstructions");
+
+        yield* primary.runtime.resumeThread({ providerThread: bound });
+        assert.include(lastParams("thread/resume"), {
+          developerInstructions: originalRole,
+          threadId: bound.nativeThreadRef?.nativeId,
+        });
+        const recovered = yield* open(instanceId);
+        yield* recovered.runtime.resumeThread({ providerThread: bound });
+        assert.include(lastParams("thread/resume"), {
+          developerInstructions: originalRole,
+          threadId: bound.nativeThreadRef?.nativeId,
+        });
+        const turn = (providerThread: OrchestrationV2ProviderThread, attemptId: string) =>
+          primary.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId,
+              providerThread,
+              now: providerThread.createdAt,
+              attemptId: RunAttemptId.make(attemptId),
+              text: "ordinary fixture text",
+            }),
+          );
+        yield* turn(bound, "standing-first");
+        const boundOrchestration = (
+          lastParams("turn/start")?.additionalContext as Record<string, { value?: string }>
+        )?.t3_code_orchestration_01?.value;
+        assert.include(boundOrchestration ?? "", "Use `delegate_task` for subagents");
+        assert.notInclude(boundOrchestration ?? "", "spawn_agent");
+        assert.notInclude(JSON.stringify(lastParams("turn/start")), originalRole);
+
+        const fork = (
+          sourceProviderThread: OrchestrationV2ProviderThread,
+          targetThreadId: ThreadId,
+        ) => primary.runtime.forkThread({ sourceProviderThread, targetThreadId });
+        const boundForkError = yield* Effect.flip(fork(bound, siblingId));
+        assert.equal(boundForkError._tag, "ProviderAdapterForkThreadError");
+        assert.equal(
+          (boundForkError.cause as { reason?: string } | undefined)?.reason,
+          "native_thread_refresh_required",
+        );
+        const targetForkError = yield* Effect.flip(fork(sibling, targetThreadId));
+        assert.equal(targetForkError._tag, "ProviderAdapterForkThreadError");
+        assert.equal(
+          (targetForkError.cause as { reason?: string } | undefined)?.reason,
+          "native_thread_refresh_required",
+        );
+        assert.isUndefined(lastParams("thread/fork"));
+        yield* primary.start(targetThreadId);
+        assert.include(lastParams("thread/start"), { developerInstructions: targetRole });
+        yield* fork(sibling, ThreadId.make("unbound-fork-destination"));
+        assert.notProperty(lastParams("thread/fork"), "developerInstructions");
+
+        const switched = yield* open(ProviderInstanceId.make("codex-other"));
+        yield* switched.start(threadId);
+        assert.notProperty(lastParams("thread/start"), "developerInstructions");
+
+        yield* fs.writeFileString(roleFile, replacementRole);
+        assert.equal(
+          (yield* Effect.flip(turn(bound, "standing-stale")))._tag,
+          "ProviderAdapterTurnStartError",
+        );
+        assert.equal(
+          (yield* Effect.flip(primary.runtime.resumeThread({ providerThread: bound })))._tag,
+          "ProviderAdapterResumeThreadError",
+        );
+        assert.include(lastParams("thread/resume"), { developerInstructions: originalRole });
+        const replacement = yield* primary.start(threadId);
+        assert.notEqual(replacement.nativeThreadRef?.nativeId, bound.nativeThreadRef?.nativeId);
+        assert.include(lastParams("thread/start"), { developerInstructions: replacementRole });
+        yield* turn(replacement, "standing-replacement");
+
+        yield* fs.remove(roleFile);
+        const beforeFailure = requests.length;
+        assert.equal(
+          (yield* Effect.flip(primary.start(threadId)))._tag,
+          "ProviderAdapterEnsureThreadError",
+        );
+        assert.equal(
+          (yield* Effect.flip(turn(replacement, "standing-unreadable")))._tag,
+          "ProviderAdapterTurnStartError",
+        );
+        assert.isFalse(
+          requests
+            .slice(beforeFailure)
+            .some(({ method }) => method === "thread/start" || method === "turn/start"),
+        );
+        yield* primary.start(siblingId);
+        assert.notProperty(lastParams("thread/start"), "developerInstructions");
+
+        yield* fs.writeFileString(bindings, "[]");
+        assert.equal(
+          (yield* Effect.flip(primary.runtime.resumeThread({ providerThread: replacement })))._tag,
+          "ProviderAdapterResumeThreadError",
+        );
+        const unbound = yield* primary.start(threadId);
+        yield* turn(unbound, "standing-unbound");
+        assert.notProperty(lastParams("thread/start"), "developerInstructions");
+        assert.isUndefined(unbound.nativeMetadata?.codexRoleDigest);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   // regression: #36520 MCP servers can tell a delegate_task child from a user thread

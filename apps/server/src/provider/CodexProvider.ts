@@ -610,10 +610,13 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
 export const codexAppServerEnvironment = (
   environment: NodeJS.ProcessEnv | undefined,
-): NodeJS.ProcessEnv => ({
-  CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
-  ...environment,
-});
+): NodeJS.ProcessEnv => {
+  const { T3CODE_CODEX_THREAD_ROLES_FILE: _rolesFile, ...inherited } = environment ?? {};
+  return {
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
+    ...inherited,
+  };
+};
 
 export function buildCodexInitializeParams(): CodexSchema.V1InitializeParams {
   return {
