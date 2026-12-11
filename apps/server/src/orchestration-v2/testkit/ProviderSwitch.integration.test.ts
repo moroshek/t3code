@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import { layerCaptainListener } from "../../CaptainServer.ts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The external custody supervisor coordinates through native file markers.
 import * as NodeFSP from "node:fs/promises";
 import { vi } from "vite-plus/test";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
