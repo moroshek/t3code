@@ -809,6 +809,94 @@ it.effect("show widens back to the first item when the thread has fewer messages
   }),
 );
 
+it.effect("show --status-only reads a failed thread without fetching its history", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-status-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const reset = "2026-12-11T05:00:00.000Z";
+    const thread = {
+      threadId,
+      projectId: "project-1",
+      title: "Long failed thread",
+      createdBy: "user",
+      creationSource: "web",
+      status: "failed",
+      latestRunId: runId,
+      activeRunId: null,
+      providerInstanceId: "codex",
+      model: "test",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      titleRegeneration: null,
+      branch: null,
+      worktreePath: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      runCount: 3_361,
+      itemCount: 42_123,
+      pendingRequestCount: 0,
+      lastErrorClass: "usage_limit",
+      usageLimitResetAt: reset,
+      archived: false,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const call = vi.fn<McpBridge.McpToolSession["call"]>(() =>
+      Effect.succeed({
+        structuredContent: {
+          thread,
+          items: [],
+          recentRuns: [],
+          nextPosition: null,
+          hasMore: false,
+        },
+      }),
+    );
+    using _session = vi
+      .spyOn(McpBridge, "mcpToolSession")
+      .mockReturnValue(Effect.succeed({ call }));
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "show",
+      threadId,
+      "--status-only",
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.deepStrictEqual(call.mock.calls, [
+      ["t3_thread_read", { threadId, beforePosition: 0, limit: 1, runLimit: 1 }],
+    ]);
+    assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
+      thread,
+      messages: [],
+      error: null,
+    });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 const git = Effect.fn("test.git")(function* (cwd: string, args: ReadonlyArray<string>) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const exitCode = yield* spawner.exitCode(ChildProcess.make("git", args, { cwd }));

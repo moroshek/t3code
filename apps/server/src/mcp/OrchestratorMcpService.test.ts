@@ -74,7 +74,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
-import { liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
@@ -4264,6 +4264,45 @@ describe("OrchestratorMcpService thread lookup", () => {
         ),
       ),
     );
+  it.effect("a status read carries the usage reset without returning history", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const limited = {
+        ...liveThreadShell(ThreadId.make(`mcp:${bareId}`)),
+        lastErrorClass: "usage_limit" as const,
+        usageLimitResetAt: "2026-12-11T05:00:00.000Z",
+      };
+      const result = yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* mcp.readThread(client, {
+          threadId: limited.id,
+          beforePosition: 0,
+          limit: 1,
+          runLimit: 1,
+        });
+      }).pipe(
+        Effect.provide(
+          service([limited], sent, {
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(limited)),
+            getRunCount: () => Effect.succeed(0),
+            getTimelinePage: (_threadId, options) => {
+              assert.equal(options.beforePosition, 0);
+              return Effect.succeed({
+                items: [],
+                totalItems: 42_123,
+                hasMore: true,
+                hasEarlier: false,
+              });
+            },
+          }),
+        ),
+      );
+      assert.deepEqual(result.items, []);
+      assert.equal(result.thread.pendingRequestCount, 0);
+      assert.equal(result.thread.lastErrorClass, "usage_limit");
+      assert.equal(result.thread.usageLimitResetAt, limited.usageLimitResetAt);
+    }),
+  );
 
   it.effect("refuses waiting without orchestration capability before reading the target", () =>
     Effect.gen(function* () {
