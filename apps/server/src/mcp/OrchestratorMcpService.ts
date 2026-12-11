@@ -3694,7 +3694,7 @@ const make = Effect.gen(function* () {
       if (input.statusOnly === true) {
         yield* loadCaller(scope, []);
         const shell = yield* threadManagement
-          .getThreadShell(input.threadId)
+          .getThreadShell(input.threadId, { includePendingRequestCount: true })
           .pipe(Effect.mapError(threadManagementFailure));
         if (shell === null || shell.deletedAt !== null) {
           return yield* threadNotFound(

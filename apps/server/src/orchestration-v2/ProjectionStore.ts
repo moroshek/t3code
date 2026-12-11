@@ -668,6 +668,7 @@ export interface ProjectionStoreV2Shape {
   >;
   readonly getThreadShell: (
     threadId: ThreadId,
+    options?: { readonly includePendingRequestCount?: boolean },
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, ProjectionStoreV2Error>;
   readonly hasProviderThread: (
     threadId: ThreadId,
@@ -10079,7 +10080,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       };
     }, Effect.mapError(shellSnapshotReadError));
 
-    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
+    const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId, options) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
@@ -10155,15 +10156,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             if (state === undefined) {
               return null;
             }
+            const shell = shellFromState({
+              state,
+              visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
+            });
+            if (options?.includePendingRequestCount !== true) return shell;
             const pendingCounts = yield* sql<{ count: number }>`
               SELECT COUNT(*) AS count FROM orchestration_v2_projection_runtime_requests
               WHERE thread_id = ${threadId} AND status = 'pending'
             `;
             return {
-              ...shellFromState({
-                state,
-                visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
-              }),
+              ...shell,
               // The selected request can also be a blocking secret or link card.
               pendingRuntimeRequestCount: Math.max(
                 pendingCounts[0]?.count ?? 0,
