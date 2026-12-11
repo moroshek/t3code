@@ -1935,7 +1935,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
-const layerCaptainTools = (stage: CaptainStage1) =>
+export const layerCaptainTools = (stage: CaptainStage1) =>
   toolkitRegistration(CaptainAcquisitionToolkit, layerCaptainAcquisitionHandlers(stage.mcp), () => {
     const fiber = Fiber.getCurrent();
     const scope =

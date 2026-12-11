@@ -38,6 +38,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Redacted from "effect/Redacted";
@@ -80,7 +81,14 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { HttpRouter, HttpServer } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientRequest,
+  HttpClientResponse,
+  HttpRouter,
+  HttpServer,
+} from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProjectionMaintenance from "../ProjectionMaintenance.ts";
@@ -666,6 +674,7 @@ describe("orchestration v2 provider switching", () => {
           parent,
         };
         const fs = yield* FileSystem.FileSystem;
+        const http = yield* HttpClient.HttpClient;
         const custody = data.custody;
         if (custody) {
           assert.deepEqual(
@@ -720,15 +729,16 @@ describe("orchestration v2 provider switching", () => {
                 Stream.filterEffect(() => fs.exists(resume)),
                 Stream.runHead,
                 Effect.timeout("45 seconds"),
-                Effect.catchTag("TimeoutError", (error) =>
-                  fs
-                    .exists(resume)
-                    .pipe(
-                      Effect.flatMap((exists) =>
-                        exists ? Effect.succeedNone : Effect.fail(error),
+                Effect.catchTags({
+                  TimeoutError: (error) =>
+                    fs
+                      .exists(resume)
+                      .pipe(
+                        Effect.flatMap((exists) =>
+                          exists ? Effect.succeedNone : Effect.fail(error),
+                        ),
                       ),
-                    ),
-                ),
+                }),
               );
             }
           });
@@ -855,7 +865,7 @@ describe("orchestration v2 provider switching", () => {
                 : undefined;
             if (endpoint !== undefined) {
               for (const route of ["/api/provider-instances", "/rpc", "/ws", "/webhooks"]) {
-                const response = yield* Effect.promise(() => fetch(endpoint + route));
+                const response = yield* http.get(endpoint + route);
                 assert.equal(response.status, 404);
               }
             }
@@ -886,26 +896,31 @@ describe("orchestration v2 provider switching", () => {
                 const app = endpoint !== undefined && enabled ? undefined : yield* openMcp(enabled);
                 let id = 0;
                 let session: string | null = null;
-                const post = (method: string, params: object) =>
-                  Effect.promise(() =>
-                    (app?.handler ?? fetch)(
-                      new Request((endpoint ?? "http://localhost") + "/mcp", {
-                        method: "POST",
-                        headers: {
-                          accept: "application/json, text/event-stream",
-                          "content-type": "application/json",
-                          authorization: `Bearer ${rawToken}`,
-                          ...(session === null
-                            ? {}
-                            : {
-                                "mcp-session-id": session,
-                                "mcp-protocol-version": "2025-06-18",
-                              }),
-                        },
-                        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
-                      }),
-                    ),
-                  );
+                const post = (method: string, params: object) => {
+                  const request = new Request((endpoint ?? "http://localhost") + "/mcp", {
+                    method: "POST",
+                    headers: {
+                      accept: "application/json, text/event-stream",
+                      "content-type": "application/json",
+                      authorization: `Bearer ${rawToken}`,
+                      ...(session === null
+                        ? {}
+                        : {
+                            "mcp-session-id": session,
+                            "mcp-protocol-version": "2025-06-18",
+                          }),
+                    },
+                    body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+                  });
+                  if (app !== undefined) return Effect.promise(() => app.handler(request));
+                  return http
+                    .execute(HttpClientRequest.fromWeb(request))
+                    .pipe(
+                      Effect.map((response) =>
+                        Option.getOrThrow(HttpClientResponse.toWeb(response)),
+                      ),
+                    );
+                };
                 const initialized = yield* post("initialize", {
                   protocolVersion: "2025-06-18",
                   capabilities: {},
@@ -1307,7 +1322,7 @@ describe("orchestration v2 provider switching", () => {
         function routesToGeneration(provider: "claude" | "codex", generation: number) {
           return { provider, instance: routes[provider], generation };
         }
-      }).pipe(Effect.provide(NodeFileSystem.layer)),
+      }).pipe(Effect.provide(Layer.merge(NodeFileSystem.layer, FetchHttpClient.layer))),
   );
 
   it.live("reserves retained captain command IDs even without a captain binding", () =>
