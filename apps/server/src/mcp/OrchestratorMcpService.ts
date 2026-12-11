@@ -1165,6 +1165,8 @@ function threadDetail(
     pendingRequestCount: projection.runtimeRequests.filter(
       (request) => request.status === "pending",
     ).length,
+    lastErrorClass: shell.lastErrorClass ?? null,
+    usageLimitResetAt: shell.usageLimitResetAt ?? null,
     archived: projection.thread.archivedAt !== null,
     ...threadSettlement(projection.thread),
     ...threadSnooze(shell, nowMs),

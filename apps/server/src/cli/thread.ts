@@ -1123,6 +1123,10 @@ const threadSendCommand = Command.make("send", {
 const threadShowCommand = Command.make("show", {
   ...projectLocationFlags,
   thread: threadArgument,
+  statusOnly: Flag.Boolean("status-only").pipe(
+    Flag.withDescription("Show thread state without messages or run error text."),
+    Flag.withDefault(false),
+  ),
   messages: Flag.Int("messages").pipe(
     Flag.withSchema(NonNegativeInt),
     Flag.withDescription("How many of the latest messages to print."),
@@ -1137,11 +1141,15 @@ const threadShowCommand = Command.make("show", {
       yield* withThreadTools(
         flags,
         Effect.fn("cli.thread.show")(function* (tools) {
-          const { thread, messages: latest } = yield* readLatestMessages(
-            tools,
-            threadId,
-            flags.messages,
-          );
+          const { thread, messages: latest } = flags.statusOnly
+            ? yield* tools
+                .call(
+                  "t3_thread_read",
+                  { threadId, beforePosition: 0, limit: 1, runLimit: 1 },
+                  OrchestratorMcpThreadReadResult,
+                )
+                .pipe(Effect.map(({ thread }) => ({ thread, messages: [] })))
+            : yield* readLatestMessages(tools, threadId, flags.messages);
           const messages = yield* Effect.forEach(latest, (item) =>
             readFullText(tools, threadId, item).pipe(
               Effect.map((text) => ({
@@ -1156,7 +1164,7 @@ const threadShowCommand = Command.make("show", {
               })),
             ),
           );
-          const error = yield* latestRunError(tools, thread);
+          const error = flags.statusOnly ? null : yield* latestRunError(tools, thread);
           if (flags.json) {
             return yield* printJson({ thread, messages, error });
           }
