@@ -55,6 +55,11 @@ import {
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
+import type { CaptainStage1 } from "../orchestration-v2/CaptainPrivateTransport.ts";
+import {
+  CaptainAcquisitionToolkit,
+  layerCaptainAcquisitionHandlers,
+} from "./CaptainAcquisitionTools.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -300,9 +305,18 @@ const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
 // Unanswered by then, the request goes on with forge tools listed, as when the lookup fails.
 const FORGE_LOOKUP_WAIT = Duration.seconds(1);
 
-const makeMcpAuthMiddleware = Effect.gen(function* () {
+const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(function* (
+  captain?: CaptainStage1,
+) {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
-  const clients = yield* Effect.serviceOption(McpClientAuthenticator);
+  const captainSessions =
+    captain === undefined
+      ? undefined
+      : Option.getOrUndefined(yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions));
+  const clients =
+    captain === undefined
+      ? yield* Effect.serviceOption(McpClientAuthenticator)
+      : Option.none<McpClientAuthenticator["Service"]>();
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
   const settingsFlags = serverSettings.getSettings.pipe(
@@ -387,16 +401,38 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         offerOAuth: Option.isSome(clients) && !looksLikeProviderToken(token),
       });
     }
+    if (
+      captain !== undefined &&
+      (invocation.client !== undefined ||
+        invocation.environmentId !== captain.mcp.origin.environment ||
+        invocation.thread?.threadId !== captain.mcp.origin.thread ||
+        invocation.thread.subagent === true)
+    )
+      return unauthorized({ request, presentedToken: true, offerOAuth: false });
+    if (captain !== undefined && invocation.thread !== undefined) {
+      const active =
+        captainSessions === undefined
+          ? undefined
+          : yield* captainSessions.read(invocation.thread.threadId);
+      if (
+        active?.providerSessionId !== invocation.thread.providerSessionId ||
+        active.providerInstanceId !== invocation.thread.providerInstanceId
+      )
+        return unauthorized({ request, presentedToken: true, offerOAuth: false });
+    }
     const asked = withModeLimit(withSenderThread(invocation, request), request);
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
-    const { linkedEnvironments, agentFeedback, workflows } = yield* settingsFlags;
+    const { linkedEnvironments, agentFeedback, workflows } =
+      captain === undefined
+        ? yield* settingsFlags
+        : { linkedEnvironments: false, agentFeedback: "off" as const, workflows: false };
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     // A hung forge CLI must not hold the request past the client's connect timeout, and an
     // abandoned wait must not interrupt the lookup, or every retry starts it over.
     const forge =
-      limited.thread === undefined
+      captain !== undefined || limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId).pipe(
             Effect.forkIn(lookupScope),
@@ -439,11 +475,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ),
     );
   }) satisfies McpAuthMiddleware;
-}).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
+});
 
 const layerMcpAuthMiddleware = HttpRouter.middleware<{
   provides: McpInvocationContext.McpInvocationContext;
-}>()(makeMcpAuthMiddleware).layer;
+}>()(makeMcpAuthMiddleware()).layer;
 
 /** Claude Code spills oversized results to files, losing locators; bound both text and its preferred structuredContent. */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;
@@ -1413,7 +1449,11 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
   A,
   E,
   R,
->(toolkit: Toolkit.Toolkit<Tools>, registration: Effect.Effect<A, E, R>) {
+>(
+  toolkit: Toolkit.Toolkit<Tools>,
+  registration: Effect.Effect<A, E, R>,
+  enabledWhen?: () => boolean,
+) {
   const server = yield* McpServer.McpServer;
   const tools: Record<string, Tool.Any> = toolkit.tools;
   const advertisingServer = McpServer.McpServer.of({
@@ -1425,6 +1465,15 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
           ? options
           : {
               ...options,
+              ...(enabledWhen === undefined
+                ? {}
+                : {
+                    annotations: Context.add(
+                      options.annotations,
+                      McpSchema.EnabledWhen,
+                      enabledWhen,
+                    ),
+                  }),
               tool: new McpSchema.Tool({
                 ...options.tool,
                 inputSchema: advertisedJsonSchema(tool),
@@ -1456,13 +1505,18 @@ const provideRegistrationServices = <Services>() =>
 export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, RX>(
   toolkit: Toolkit.Toolkit<Tools>,
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX>,
+  enabledWhen?: () => boolean,
 ) =>
   Layer.effectDiscard(
     withToolAnalytics(
       withToolResultCapture(
         withToolSpans(
           withClientInput(
-            withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+            withAdvertisedSchemas(
+              toolkit,
+              McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+              enabledWhen,
+            ),
           ),
         ),
       ),
@@ -1881,6 +1935,44 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
-export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents),
-);
+export const layerCaptainTools = (stage: CaptainStage1) =>
+  toolkitRegistration(CaptainAcquisitionToolkit, layerCaptainAcquisitionHandlers(stage.mcp), () => {
+    const fiber = Fiber.getCurrent();
+    const scope =
+      fiber && Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext);
+    return (
+      scope?.client === undefined &&
+      scope?.environmentId === stage.mcp.origin.environment &&
+      scope.thread?.threadId === stage.mcp.origin.thread &&
+      scope.thread.subagent !== true
+    );
+  });
+
+export const layerWithCaptain = (stage?: CaptainStage1) =>
+  layerMcpTransport(
+    Layer.mergeAll(
+      layerTools,
+      layerToolSearch,
+      layerMilestoneEvents,
+      stage === undefined ? Layer.empty : layerCaptainTools(stage),
+    ),
+  );
+
+export const layer = layerWithCaptain();
+
+// This socket serves only Stage 1 acquisition. Even valid sibling tokens are refused before MCP initialization.
+export const layerCaptainOnly = (stage: CaptainStage1) =>
+  McpServer.layerHttp({
+    name: "T3 Code Captain",
+    version: packageJson.version,
+    path: MCP_HTTP_PATH,
+    protocols: mcpProtocols,
+    allowSessionTermination: true,
+    registrations: layerCaptainTools(stage),
+  }).pipe(
+    Layer.provide(
+      HttpRouter.middleware<{
+        provides: McpInvocationContext.McpInvocationContext;
+      }>()(makeMcpAuthMiddleware(stage)).layer,
+    ),
+  );

@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Switch receipts use server-local random command IDs.
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
@@ -212,6 +213,17 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
+import {
+  type CaptainProviderSwitch,
+  type CaptainSwitchConfig,
+  CaptainSwitchError,
+  makeCaptainProviderSwitch,
+  captainSwitchCommandId,
+  CAPTAIN_SWITCH_COMMAND_PREFIX,
+} from "./CaptainProviderSwitch.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
+import { McpSessionRegistry } from "../mcp/McpSessionRegistry.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
@@ -439,6 +451,7 @@ export interface OrchestratorV2Shape {
   readonly restartContinuationPending: (run: OrchestrationV2Run) => Effect.Effect<boolean>;
   /** Declined continuations emit no thread event; this still wakes waiters. */
   readonly awaitRestartContinuation: (run: OrchestrationV2Run) => Effect.Effect<void>;
+  readonly captainProviderSwitch?: CaptainProviderSwitch;
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
@@ -1691,7 +1704,11 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
       isOrchestrationV2WorkActive(task.status),
   );
 
-const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
+const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* (captain?: {
+  readonly config: CaptainSwitchConfig;
+  readonly mcpSessions: McpProviderSessions["Service"];
+  readonly mcpRegistry: McpSessionRegistry["Service"];
+}) {
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
@@ -1729,6 +1746,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  const captainThreadId = captain?.config.origin.thread;
+  const captainSelectionAllowed = (
+    thread: OrchestrationV2AppThread,
+    instance: ProviderInstanceId,
+  ) => thread.id !== captainThreadId || thread.providerInstanceId === instance;
+  const requireCaptainSelection = (
+    command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
+    thread: OrchestrationV2AppThread,
+    instance: ProviderInstanceId,
+  ) =>
+    captainSelectionAllowed(thread, instance)
+      ? Effect.void
+      : Effect.fail(
+          new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Provider changes on this captain thread require the controller.",
+          }),
+        );
+
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const nativeImportLocks = yield* KeyedLock.make<ProviderThreadId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
@@ -2641,6 +2678,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      if (!captainSelectionAllowed(projection.thread, modelSelection.instanceId)) return;
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -6615,6 +6653,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly forceRestart: boolean;
   }) {
+    yield* requireCaptainSelection(
+      input.command,
+      input.projection.thread,
+      input.modelSelection.instanceId,
+    );
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
       return yield* new OrchestratorDispatchError({
@@ -6623,6 +6666,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Target run ${input.targetRunId} was not found.`,
       });
     }
+    yield* requireCaptainSelection(
+      input.command,
+      input.projection.thread,
+      targetRun.providerInstanceId,
+    );
     yield* ensureSteeringMessage(input.command, input);
     // An explicit restart already gives up the turn, so only steering holds commands back.
     if (!input.forceRestart && isSlashCommand(input)) {
@@ -7752,6 +7800,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    yield* requireCaptainSelection(command, projection.thread, modelSelection.instanceId);
     // Native goal commands must not steer an existing turn.
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
@@ -8255,6 +8304,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       modelSelection = queueTailModelSelection(projection);
     }
+    yield* requireCaptainSelection(command, projection.thread, modelSelection.instanceId);
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
@@ -12795,6 +12845,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    yield* requireCaptainSelection(command, projection.thread, modelSelection.instanceId);
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },
@@ -13219,6 +13270,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} has no failed workspace preparation to retry.`,
       });
     }
+    yield* requireCaptainSelection(command, projection.thread, state.run.providerInstanceId);
     if (projection.runs.some((run) => run.id !== state.run.id && isActiveRun(run))) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -16736,12 +16788,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
+    controllerSwitch = false,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
       "orchestration_v2.command_type": command.type,
       "orchestration_v2.thread_id": commandThreadId(command),
     });
+
+    // Refuse regular commands even on receipt replay. Only the server-local dispatcher can
+    // reach this function with controllerSwitch set, and it holds this same thread lock.
+    if (
+      captain !== undefined &&
+      !controllerSwitch &&
+      command.commandId.startsWith(CAPTAIN_SWITCH_COMMAND_PREFIX)
+    ) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This command ID is reserved for the captain controller.",
+      });
+    }
+
+    if (captainThreadId !== undefined && commandThreadId(command) === captainThreadId) {
+      if (
+        (command.type === "provider.switch" && !controllerSwitch) ||
+        command.type === "thread.delete" ||
+        command.type === "thread.create" ||
+        command.type === "thread.fork"
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This command is unavailable on a controller-bound captain thread.",
+        });
+      }
+      if (
+        command.type === "thread.model-selection.set" ||
+        command.type === "message.dispatch" ||
+        command.type === "queued-run.edit"
+      ) {
+        const thread = yield* findThread(captainThreadId);
+        if (thread !== null && command.modelSelection !== undefined) {
+          yield* requireCaptainSelection(command, thread, command.modelSelection.instanceId);
+        }
+      }
+    }
 
     const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
       Effect.mapError(
@@ -17104,6 +17196,182 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ? withSubagentParentLock(command.threadId, dispatch)
       : dispatch;
   });
+
+  const captainProviderSwitch =
+    captain === undefined
+      ? undefined
+      : makeCaptainProviderSwitch(captain.config, {
+          withLock: (effect) => threadDispatch.withLock(captain.config.origin.thread, effect),
+          isCurrentCredential: Effect.fn("Orchestrator.isCurrentCaptainCredential")(
+            function* (id, instance) {
+              const threadId = captain.config.origin.thread;
+              const credential = yield* captain.mcpSessions.read(threadId);
+              if (
+                credential?.providerSessionId !== id ||
+                credential.providerInstanceId !== instance
+              ) {
+                return false;
+              }
+              const admitted = yield* captain.mcpRegistry.resolve(
+                credential.authorizationHeader.replace(/^Bearer\s+/, ""),
+              );
+              return (
+                admitted?.thread.providerSessionId === id &&
+                admitted.thread.threadId === threadId &&
+                admitted.thread.providerInstanceId === instance &&
+                admitted.environmentId === captain.config.origin.environment &&
+                admitted.thread.subagent !== true
+              );
+            },
+          ),
+          readEffective: Effect.gen(function* () {
+            const threadId = captain.config.origin.thread;
+            const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+            const { lineage } = thread;
+            if (
+              thread.id !== threadId ||
+              lineage.parentThreadId !== null ||
+              lineage.relationshipToParent !== null ||
+              lineage.rootThreadId !== threadId ||
+              lineage.sideChat === true ||
+              lineage.workflowStep === true ||
+              thread.archivedAt !== null ||
+              thread.deletedAt !== null ||
+              thread.providerInstanceId !== thread.modelSelection.instanceId
+            ) {
+              return null;
+            }
+            const instance = thread.providerInstanceId;
+            const adapter = yield* providerAdapters.get(instance);
+            const metadata =
+              providerAdapters.getMetadata === undefined
+                ? undefined
+                : yield* providerAdapters.getMetadata(instance);
+            if (
+              metadata !== undefined &&
+              (!metadata.enabled || metadata.driver !== adapter.driver)
+            ) {
+              return null;
+            }
+            const { providerSessions: sessions } =
+              yield* projectionStore.getThreadProviderContext(threadId);
+            const live = sessions.filter(
+              (session) => session.status !== "stopped" && session.status !== "error",
+            );
+            if (
+              live.some(
+                (session) =>
+                  session.providerInstanceId !== instance || session.driver !== adapter.driver,
+              )
+            ) {
+              return null;
+            }
+            return {
+              instance,
+              driver: adapter.driver,
+              busy: runs.some((run) => run.status === "queued" || isActiveRun(run)),
+              hasLiveSession: live.length > 0,
+              model: thread.modelSelection.model,
+            };
+          }).pipe(
+            Effect.mapError(
+              () => new CaptainSwitchError({ reason: "Route readback unavailable." }),
+            ),
+          ),
+          hasCommandReceipt: (route) =>
+            commandReceipts.getByCommandId(captainSwitchCommandId(captain.config, route)).pipe(
+              Effect.map(Option.isSome),
+              Effect.mapError(
+                () => new CaptainSwitchError({ reason: "Switch evidence unavailable." }),
+              ),
+            ),
+          hasSwitchReceipt: Effect.fn("Orchestrator.captainSwitchReceipt")(
+            function* (route) {
+              const threadId = captain.config.origin.thread;
+              const commandId = captainSwitchCommandId(captain.config, route);
+              const receipt = yield* commandReceipts.getByCommandId(commandId);
+              if (
+                Option.isNone(receipt) ||
+                receipt.value.status !== "accepted" ||
+                receipt.value.threadId !== threadId ||
+                receipt.value.commandType !== "provider.switch"
+              )
+                return false;
+
+              const events = yield* eventSink
+                .readByCommandId({ commandId })
+                .pipe(Stream.runCollect);
+              const switches = events.filter(
+                ({ event }) => event.type === "thread.provider-switched",
+              );
+              const switched = switches[0]?.event;
+              if (
+                switches.length !== 1 ||
+                switched?.type !== "thread.provider-switched" ||
+                switched.threadId !== threadId ||
+                switched.payload.providerInstanceId !== route.instance
+              )
+                return false;
+
+              const detachIds = new Set(
+                events.flatMap(({ event }) =>
+                  event.type === "provider-session.detached"
+                    ? [
+                        `effect:${commandId}:provider-session.detach:${event.payload.providerSessionId}`,
+                      ]
+                    : [],
+                ),
+              );
+              const detaches = (yield* effectOutbox.listByCommandId(commandId)).filter(
+                (effect) => effect.request.type === "provider-session.detach",
+              );
+              return (
+                detaches.length === detachIds.size &&
+                detaches.every(
+                  (effect) =>
+                    detachIds.has(effect.id) &&
+                    effect.threadId === threadId &&
+                    effect.status === "succeeded",
+                )
+              );
+            },
+            Effect.mapError(
+              () => new CaptainSwitchError({ reason: "Switch evidence unavailable." }),
+            ),
+          ),
+          apply: Effect.fn("Orchestrator.captainProviderSwitch")(
+            function* (route, modelSelection) {
+              const threadId = captain.config.origin.thread;
+              const commandId = captainSwitchCommandId(captain.config, route);
+              const credential = yield* captain.mcpSessions.read(threadId);
+              // Revoke before dispatch so even a lost reply cannot leave the old token usable.
+              if (credential !== undefined) {
+                yield* captain.mcpRegistry.revokeProviderSession(credential.providerSessionId);
+                yield* captain.mcpSessions.clear(threadId);
+              }
+              const receipt = yield* dispatchWithReceiptEffect(
+                { type: "provider.switch", commandId, threadId, modelSelection },
+                [],
+                undefined,
+                true,
+              );
+              if (
+                receipt.replayed ||
+                !receipt.storedEvents.some(
+                  ({ event }) =>
+                    event.type === "thread.provider-switched" &&
+                    event.threadId === threadId &&
+                    event.payload.providerInstanceId === modelSelection.instanceId,
+                )
+              ) {
+                return yield* new CaptainSwitchError({ reason: "Switch completion is ambiguous." });
+              }
+            },
+            Effect.mapError(
+              () => new CaptainSwitchError({ reason: "Switch dispatch unavailable." }),
+            ),
+          ),
+        });
 
   const parentTaskSyncRetries = yield* FiberSet.make();
   const syncDelegatedParentTask = Effect.fn("Orchestrator.syncDelegatedParentTask")(function* (
@@ -17640,6 +17908,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    ...(captainProviderSwitch === undefined ? {} : { captainProviderSwitch }),
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
@@ -17870,9 +18139,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 });
 
-export const layer: Layer.Layer<
-  OrchestratorV2,
-  never,
+type OrchestratorRequirements =
   | CheckpointServiceV2
   | FileSystem.FileSystem
   | Path.Path
@@ -17890,8 +18157,41 @@ export const layer: Layer.Layer<
   | RuntimePolicyV2
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
-  | ThreadForkServiceV2
-> = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
+  | ThreadForkServiceV2;
+
+const commandSupport = Layer.merge(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer);
+
+export const layer: Layer.Layer<OrchestratorV2, never, OrchestratorRequirements> = Layer.effect(
+  OrchestratorV2,
+  makeOrchestrator(),
+).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.
-  Layer.provide(Layer.merge(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer)),
+  Layer.provide(commandSupport),
 );
+
+/** Explicit opt-in for a private controller transport. Normal server assembly uses layer above. */
+export const captainSwitchLayer = (config: CaptainSwitchConfig) =>
+  Layer.effect(
+    OrchestratorV2,
+    Effect.gen(function* () {
+      const environment = yield* (yield* ServerEnvironmentIdentity).getEnvironmentId;
+      if (config.origin.environment !== environment) {
+        return yield* new CaptainSwitchError({
+          reason: "Captain binding is for another environment.",
+        });
+      }
+      if (
+        !Number.isSafeInteger(config.initial.generation) ||
+        config.initial.generation < 1 ||
+        config.initial.instance !== config.routes[config.initial.provider] ||
+        config.routes.claude === config.routes.codex
+      ) {
+        return yield* new CaptainSwitchError({ reason: "Invalid captain route configuration." });
+      }
+      return yield* makeOrchestrator({
+        config,
+        mcpSessions: yield* McpProviderSessions,
+        mcpRegistry: yield* McpSessionRegistry,
+      });
+    }),
+  ).pipe(Layer.provide(commandSupport));

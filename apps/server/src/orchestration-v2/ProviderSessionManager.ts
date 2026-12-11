@@ -465,6 +465,11 @@ function providerThreadLoadKey(input: {
   });
 }
 
+export class CaptainSessionThread extends Context.Reference<ThreadId | undefined>(
+  "t3/orchestration-v2/CaptainSessionThread",
+  { defaultValue: () => undefined },
+) {}
+
 export const layerWithOptions = (
   options: ProviderSessionManagerV2LayerOptions = {},
 ): Layer.Layer<
@@ -484,6 +489,7 @@ export const layerWithOptions = (
   Layer.effect(
     ProviderSessionManagerV2,
     Effect.gen(function* () {
+      const captain = yield* CaptainSessionThread;
       const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
       const fileSystem = yield* FileSystem.FileSystem;
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
@@ -530,21 +536,26 @@ export const layerWithOptions = (
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
-      const promptSuggestionsEnabled = Option.isNone(serverSettings)
-        ? Effect.succeed(false)
-        : serverSettings.value.getSettings.pipe(
-            Effect.map((settings) => settings.promptSuggestionsEnabled),
-            Effect.orElseSucceed(() => false),
-          );
+      const promptSuggestionsEnabled =
+        captain !== undefined || Option.isNone(serverSettings)
+          ? Effect.succeed(false)
+          : serverSettings.value.getSettings.pipe(
+              Effect.map((settings) => settings.promptSuggestionsEnabled),
+              Effect.orElseSucceed(() => false),
+            );
       // Read per turn, so the feedback instruction follows the setting without a restart.
-      const agentFeedbackMode = Option.isNone(serverSettings)
-        ? Effect.succeed("off" as const)
-        : serverSettings.value.getSettings.pipe(
-            Effect.map((settings) => settings.agentFeedback.mode),
-            Effect.orElseSucceed(() => "off" as const),
-          );
+      const agentFeedbackMode =
+        captain !== undefined || Option.isNone(serverSettings)
+          ? Effect.succeed("off" as const)
+          : serverSettings.value.getSettings.pipe(
+              Effect.map((settings) => settings.agentFeedback.mode),
+              Effect.orElseSucceed(() => "off" as const),
+            );
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
+          if (captain !== undefined) {
+            return { browser: false, device: false, tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS };
+          }
           if (Option.isNone(serverSettings))
             return {
               browser: true,
@@ -617,6 +628,7 @@ export const layerWithOptions = (
         },
       );
       const readLinkedEnvironments = Effect.gen(function* () {
+        if (captain !== undefined) return false;
         if (options.configureMcp === false || Option.isNone(serverSettings)) return undefined;
         return yield* serverSettings.value.getSettings.pipe(
           Effect.map((settings) => settings.linkedEnvironmentsEnabled),
@@ -699,7 +711,7 @@ export const layerWithOptions = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
       ): Effect.Effect<PreparedMcpCredential> =>
-        options.configureMcp === false
+        options.configureMcp === false || (captain !== undefined && captain !== threadId)
           ? mcpSessions
               .clear(threadId)
               .pipe(Effect.as<PreparedMcpCredential>({ mcpCredentialId: undefined, issued: false }))

@@ -19,6 +19,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -237,6 +238,11 @@ function compactUndefined<T extends Record<string, unknown>>(record: T): T {
 
 const decodeDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
 
+class CaptainEventThread extends Context.Service<
+  CaptainEventThread,
+  { readonly id: ThreadId; readonly rootOnly: boolean }
+>()("t3/orchestration-v2/ProviderEventIngestor/CaptainEventThread") {}
+
 export const layer: Layer.Layer<
   ProviderEventIngestorV2,
   never,
@@ -259,6 +265,7 @@ export const layer: Layer.Layer<
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
     const scope = yield* Effect.scope;
+    const captainThread = Option.getOrUndefined(yield* Effect.serviceOption(CaptainEventThread));
     const completedTurnAnalytics = new Set<string>();
 
     const makeDomainEvent =
@@ -468,10 +475,27 @@ export const layer: Layer.Layer<
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
         function* (input) {
+          if (
+            captainThread?.rootOnly === true &&
+            (input.threadId !== captainThread.id ||
+              (input.event.type === "app_thread.created" &&
+                input.event.appThread.id !== captainThread.id))
+          )
+            return [];
           switch (input.event.type) {
             case "app_thread.created": {
               const offered = input.event.appThread;
               const existing = yield* projections.findThread(offered.id);
+              // A provider's delayed root-thread rename can carry the selection from
+              // before a switch. It cannot choose the root thread's next provider.
+              if (
+                offered.id === captainThread?.id &&
+                (existing === null ||
+                  offered.modelSelection.instanceId !== existing.providerInstanceId ||
+                  input.providerInstanceId !== existing.providerInstanceId)
+              ) {
+                return [];
+              }
               if (
                 existing !== null &&
                 (input.event.createOnly === true ||
@@ -927,3 +951,6 @@ export const layer: Layer.Layer<
     });
   }),
 );
+
+export const layerForCaptain = (threadId: ThreadId, rootOnly = false) =>
+  layer.pipe(Layer.provide(Layer.succeed(CaptainEventThread, { id: threadId, rootOnly })));

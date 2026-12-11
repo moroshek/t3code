@@ -388,6 +388,16 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+export class CaptainTurnWorkspace extends Context.Reference<
+  | {
+      readonly threadId: ThreadId;
+      readonly path: string;
+    }
+  | undefined
+>("t3/orchestration-v2/CaptainTurnWorkspace", {
+  defaultValue: () => undefined,
+}) {}
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
@@ -425,7 +435,9 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
-    const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
+    const captain = yield* CaptainTurnWorkspace;
+    const restoreMissingWorktree =
+      captain === undefined ? yield* makeRestoreMissingWorktree : undefined;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
@@ -959,7 +971,27 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      if (
+        captain !== undefined &&
+        (projection.thread.id !== captain.threadId ||
+          (projection.thread.worktreePath !== null &&
+            projection.thread.worktreePath !== captain.path) ||
+          (yield* fileSystem.realPath(captain.path).pipe(Effect.orElseSucceed(() => null))) !==
+            captain.path)
+      ) {
+        yield* settleStartFailure({
+          signal: "captain-workspace-denied",
+          title: "Captain turn workspace unavailable",
+          error: new Error("The approved captain thread and workspace are required."),
+          message: "The approved captain thread and workspace are required.",
+        });
+        return;
+      }
+      const recreateResult = yield* Effect.result(
+        restoreMissingWorktree === undefined
+          ? Effect.undefined
+          : restoreMissingWorktree(projection.thread),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         yield* settleStartFailure({

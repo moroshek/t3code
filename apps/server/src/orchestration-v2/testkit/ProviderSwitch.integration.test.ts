@@ -1,10 +1,14 @@
+import * as Context from "effect/Context";
+import { layerCaptainListener } from "../../CaptainServer.ts";
+import * as NodeFSP from "node:fs/promises";
 import { vi } from "vite-plus/test";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   type ChatAttachment,
   EventId,
+  EnvironmentId,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -35,6 +39,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -72,6 +77,30 @@ import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as EffectAcpErrors from "effect-acp/errors";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { HttpRouter, HttpServer } from "effect/http";
+import * as NetAddress from "effect/net/NetAddress";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProjectionMaintenance from "../ProjectionMaintenance.ts";
+import { EVENT_LOG_PRUNE_MARK } from "../../persistence/OrchestrationEventStore.ts";
+import * as JointMcpHttp from "../../mcp/McpHttpServer.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as ThreadManagement from "../ThreadManagementService.ts";
+import { CaptainResult, makeCaptainStage1 } from "../CaptainPrivateTransport.ts";
+import * as JointMcpRegistry from "../../mcp/McpSessionRegistry.ts";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import { dispatchCaptainAcquisition } from "../../mcp/CaptainClaimDispatch.ts";
+import {
+  McpInvocationContext,
+  type McpThreadInvocationScope,
+} from "../../mcp/McpInvocationContext.ts";
+import {
+  captainSwitchCommandId,
+  CaptainSwitchError,
+  type CaptainClaimContext,
+} from "../CaptainProviderSwitch.ts";
+import type { CaptainAcquisition } from "../CaptainCpAdapter.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -607,6 +636,897 @@ class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegi
 ) {}
 
 describe("orchestration v2 provider switching", () => {
+  const jointFixture = process.env.JOINT_CP_FIXTURE;
+  const decodeCaptainResult = Schema.decodeUnknownEffect(CaptainResult);
+  it.live.skipIf(jointFixture === undefined)(
+    "joins real T3 dispatch with CP across lost reply, restart, and rollback",
+    () =>
+      Effect.gen(function* () {
+        const data = JSON.parse(jointFixture!) as {
+          socket: string;
+          database: string;
+          origin: [string, string, string, string, null];
+          tasks: { prior: string; claude: string; codex: string };
+          claude: string;
+          codex: string;
+          custody?: {
+            phase: "prepare" | "resume" | "publish";
+            home: string;
+            workspace: string;
+          };
+        };
+        const [seat, enrollment, environment, root, parent] = data.origin;
+        const origin = {
+          seat,
+          enrollment,
+          environment: EnvironmentId.make(environment),
+          thread: ThreadId.make(root),
+          parent,
+        };
+        const custody = data.custody;
+        if (custody) {
+          assert.deepEqual(
+            Object.keys(process.env).filter((name) => /^(CP_|PG|DATABASE_URL)/.test(name)),
+            [],
+          );
+        }
+        const fixtureSecret = (name: string, fallback: string) =>
+          custody
+            ? Effect.promise(() => NodeFSP.readFile(custody.home + "/" + name, "utf8"))
+            : Effect.succeed(fallback);
+        const credential = Redacted.make(
+          yield* fixtureSecret("controller-credential", "synthetic-joint-controller-credential"),
+        );
+        const receiptKey = Redacted.make(
+          yield* fixtureSecret("receipt-key", "synthetic-fixture-receipt-key"),
+        );
+        const selections = {
+          claude: { ...CLAUDE_MODEL_SELECTION, instanceId: ProviderInstanceId.make(data.claude) },
+          codex: { ...CODEX_MODEL_SELECTION, instanceId: ProviderInstanceId.make(data.codex) },
+        };
+        const routes = { claude: selections.claude.instanceId, codex: selections.codex.instanceId };
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const cwd = custody?.workspace ?? (yield* checkpointWorkspace("captain-joint"));
+        const quota = yield* Ref.make<"AVAILABLE" | "EXHAUSTED">("AVAILABLE");
+        const stage1 = makeCaptainStage1({
+          socketPath: data.socket,
+          config: {
+            origin,
+            receiptKey,
+            controllerCredential: credential,
+            initial: { provider: "claude", instance: routes.claude, generation: 1 },
+          },
+          selections,
+          readQuota: (route) =>
+            Effect.gen(function* () {
+              assert.equal(route.instance, routes[route.provider]);
+              return {
+                ...route,
+                observedAt: DateTime.formatIso(yield* DateTime.now),
+                state: route.provider === "claude" ? yield* Ref.get(quota) : "AVAILABLE",
+              };
+            }),
+        });
+        const verifyCustody = () =>
+          Effect.gen(function* () {
+            if (!custody) return;
+            yield* Effect.promise(async () => {
+              await NodeFSP.writeFile(custody.home + "/ready.tmp", String(process.pid));
+              await NodeFSP.rename(custody.home + "/ready.tmp", custody.home + "/ready");
+            });
+            yield* Effect.promise(() =>
+              expect
+                .poll(
+                  async () => {
+                    try {
+                      await NodeFSP.readFile(custody.home + "/continue");
+                      return true;
+                    } catch (error) {
+                      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+                      return false;
+                    }
+                  },
+                  { interval: 50, timeout: 45_000 },
+                )
+                .toBe(true),
+            );
+          });
+        const claim = (taskId: string) => ({ verb: "claim", taskId }) as const;
+        const claudeReady = yield* Deferred.make<void>();
+        const claudeRelease = yield* Deferred.make<void>();
+        const codexReady = yield* Deferred.make<void>();
+        const codexRelease = yield* Deferred.make<void>();
+        const registry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: routes.claude,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: selections.claude,
+            responseByRunOrdinal: { 1: "Claude fixture" },
+            holdFirstTurn: claudeReady,
+            releaseFirstTurn: claudeRelease,
+            capturedTurns,
+          }),
+          makeTestAdapter({
+            instanceId: routes.codex,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: selections.codex,
+            responseByRunOrdinal: { 1: "Codex fixture" },
+            holdRunOrdinal: 2,
+            holdFirstTurn: codexReady,
+            releaseFirstTurn: codexRelease,
+            capturedTurns,
+          }),
+        ]);
+        const fakeHttp = HttpServer.HttpServer.of({
+          address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43123),
+          serve: (() => Effect.void) as HttpServer.HttpServer["Service"]["serve"],
+        });
+
+        // Each phase opens its own T3 service graph and MCP registry against the same SQLite file.
+        const phase = () =>
+          Effect.gen(function* () {
+            const mcpRegistry = yield* JointMcpRegistry.__testing.make().pipe(
+              Effect.provideService(HttpServer.HttpServer, fakeHttp),
+              Effect.provideService(ServerEnvironment.ServerEnvironment, {
+                getEnvironmentId: Effect.succeed(origin.environment),
+                getDescriptor: Effect.die("unused fixture descriptor"),
+              }),
+              Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            );
+            const databaseLayer = SqlitePersistence.layerFromPath(data.database).pipe(
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            );
+            return ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "captain-joint",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              registry,
+              {
+                databaseLayer,
+                captainSwitch: stage1.config,
+                mcpRegistry,
+              },
+            ).pipe(
+              Layer.merge(
+                Layer.mergeAll(
+                  Layer.succeed(JointMcpRegistry.McpSessionRegistry, mcpRegistry),
+                  databaseLayer,
+                  ProjectionMaintenance.layer.pipe(Layer.provide(databaseLayer)),
+                ),
+              ),
+            );
+          });
+        const services = (loseSwitchReply: boolean) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const sessions = yield* McpProviderSessions.McpProviderSessions;
+            const admitted = yield* JointMcpRegistry.McpSessionRegistry;
+            const captain = orchestrator.captainProviderSwitch!;
+            const stage = stage1.bind(captain, {
+              readThread: captain.readThread,
+              switchRoute: (...args) =>
+                captain
+                  .switchRoute(...args)
+                  .pipe(
+                    Effect.andThen(worker.drain().pipe(Effect.orDie)),
+                    Effect.andThen(
+                      loseSwitchReply
+                        ? Effect.fail(
+                            new CaptainSwitchError({ reason: "Synthetic lost switch reply." }),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            });
+            const tcpRoutes = JointMcpHttp.layerCaptainOnly(stage).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(JointMcpRegistry.McpSessionRegistry, admitted),
+                  Layer.succeed(McpProviderSessions.McpProviderSessions, sessions),
+                  Layer.mock(ThreadManagement.ThreadManagementService)({
+                    getThreadShell: orchestrator.getThreadShell,
+                  }),
+                  ServerSettings.layerTest(),
+                ),
+              ),
+            );
+            const listener = custody
+              ? yield* Layer.build(
+                  layerCaptainListener({
+                    // The disposable external supervisor already holds the writer lease.
+                    acquireCustody: Effect.void,
+                    routes: tcpRoutes,
+                  }),
+                )
+              : undefined;
+            const address = listener && Context.get(listener, HttpServer.HttpServer).address;
+            const endpoint =
+              address && NetAddress.isInetAddress(address)
+                ? `http://127.0.0.1:${address.port}`
+                : undefined;
+            if (endpoint !== undefined) {
+              for (const route of ["/api/provider-instances", "/rpc", "/ws", "/webhooks"]) {
+                const response = yield* Effect.promise(() => fetch(endpoint + route));
+                assert.equal(response.status, 404);
+              }
+            }
+            const openMcp = (enabled: boolean) =>
+              Effect.acquireRelease(
+                Effect.sync(() =>
+                  HttpRouter.toWebHandler(
+                    JointMcpHttp.layerMcpTransport(
+                      enabled ? JointMcpHttp.layerCaptainTools(stage) : Layer.empty,
+                    ).pipe(
+                      Layer.provide(
+                        Layer.mergeAll(
+                          Layer.succeed(JointMcpRegistry.McpSessionRegistry, admitted),
+                          Layer.mock(ThreadManagement.ThreadManagementService)({
+                            getThreadShell: orchestrator.getThreadShell,
+                          }),
+                          ServerSettings.layerTest(),
+                        ),
+                      ),
+                    ),
+                    { disableLogger: true },
+                  ),
+                ),
+                (app) => Effect.promise(() => app.dispose()),
+              );
+            const mcp = (rawToken: string, enabled = true) =>
+              Effect.gen(function* () {
+                const app = endpoint !== undefined && enabled ? undefined : yield* openMcp(enabled);
+                let id = 0;
+                let session: string | null = null;
+                const post = (method: string, params: object) =>
+                  Effect.promise(() =>
+                    (app?.handler ?? fetch)(
+                      new Request((endpoint ?? "http://localhost") + "/mcp", {
+                        method: "POST",
+                        headers: {
+                          accept: "application/json, text/event-stream",
+                          "content-type": "application/json",
+                          authorization: `Bearer ${rawToken}`,
+                          ...(session === null
+                            ? {}
+                            : {
+                                "mcp-session-id": session,
+                                "mcp-protocol-version": "2025-06-18",
+                              }),
+                        },
+                        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+                      }),
+                    ),
+                  );
+                const initialized = yield* post("initialize", {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                  clientInfo: { name: "captain fixture", version: "1" },
+                });
+                session = initialized.headers.get("mcp-session-id");
+                yield* Effect.promise(() => initialized.text());
+                const json = <A>(method: string, params: object) =>
+                  post(method, params).pipe(
+                    Effect.flatMap((response) =>
+                      Effect.promise(async () => (await response.json()) as A),
+                    ),
+                  );
+                return {
+                  status: initialized.status,
+                  list: () =>
+                    json<{
+                      result: {
+                        tools: Array<{ name: string; inputSchema: { properties: object } }>;
+                      };
+                    }>("tools/list", {}),
+                  call: (name: string, args: object) =>
+                    json<{
+                      error?: object;
+                      result?: {
+                        isError?: boolean;
+                        structuredContent?: unknown;
+                        content: Array<{ text: string }>;
+                      };
+                    }>("tools/call", { name, arguments: args }),
+                };
+              });
+            const wake = (key: string, scheduled: boolean, held = false) =>
+              Effect.gen(function* () {
+                yield* orchestrator.dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`captain-joint:${key}`),
+                  threadId: origin.thread,
+                  messageId: MessageId.make(`captain-joint:${key}`),
+                  createdBy: "user",
+                  creationSource: "web",
+                  text: key,
+                  attachments: [],
+                  dispatchMode: { type: "start_immediately" },
+                  ...(scheduled
+                    ? { scheduledTaskId: ScheduledTaskId.make("captain-joint-fixture-wake") }
+                    : {}),
+                });
+                if (!held) {
+                  yield* waitForIdle(origin.thread);
+                  yield* worker.drain();
+                }
+              });
+            const token = () =>
+              Effect.gen(function* () {
+                const session = yield* sessions.read(origin.thread);
+                assert.isDefined(session, "real session manager must issue a credential");
+                return session!.authorizationHeader.replace(/^Bearer\s+/, "");
+              });
+            const scope = (rawToken: string) =>
+              Effect.gen(function* () {
+                const current = yield* admitted.resolve(rawToken);
+                assert.isDefined(current, "real MCP registry must admit the caller");
+                return current!;
+              });
+            const dispatch = (caller: McpThreadInvocationScope, request: CaptainAcquisition) =>
+              dispatchCaptainAcquisition(captain, stage.adapter.prepareAcquisition, request).pipe(
+                Effect.provideService(McpInvocationContext, caller),
+              );
+            return { orchestrator, ...stage, wake, token, scope, dispatch, admitted, mcp, worker };
+          });
+
+        const expectedId = captainSwitchCommandId(stage1.config, routesToGeneration("codex", 2));
+        const prepare = Effect.gen(function* () {
+          const {
+            orchestrator,
+            captain,
+            adapter,
+            wake,
+            token,
+            scope,
+            dispatch,
+            admitted,
+            mcp,
+            result,
+          } = yield* services(false);
+          const sink = yield* EventSink.EventSinkV2;
+          const seed = ThreadId.make("thread:captain-joint-seed");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("captain-joint:seed"),
+            threadId: seed,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Synthetic captain",
+            modelSelection: selections.claude,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          const { thread } = yield* orchestrator.getThreadProjection(seed);
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("captain-joint:enrollment"),
+                type: "thread.created",
+                threadId: origin.thread,
+                providerInstanceId: routes.claude,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...thread,
+                  id: origin.thread,
+                  lineage: { ...thread.lineage, rootThreadId: origin.thread },
+                },
+              },
+            ],
+          });
+          yield* wake("initial Claude turn", false, true);
+          yield* Deferred.await(claudeReady);
+          const oldToken = yield* token();
+          if (custody) {
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(custody.home + "/old-session-fixture", oldToken, { mode: 0o600 }),
+            );
+          }
+          yield* verifyCustody();
+          const caller = yield* scope(oldToken);
+          const sibling = yield* admitted.issue({
+            threadId: seed,
+            providerInstanceId: routes.claude,
+          });
+          const siblingScope = yield* scope(
+            sibling.config.authorizationHeader.replace(/^Bearer\s+/, ""),
+          );
+          assert.equal(
+            (yield* Effect.result(dispatch(siblingScope, claim(data.tasks.prior))))._tag,
+            "Failure",
+          );
+          const siblingMcp = yield* mcp(sibling.config.authorizationHeader.slice("Bearer ".length));
+          if (custody) {
+            assert.equal(siblingMcp.status, 401);
+            assert.equal((yield* mcp("unrecognized-fixture-token")).status, 401);
+          } else {
+            assert.notInclude(JSON.stringify(yield* siblingMcp.list()), "t3_cp_captain_claim");
+            const refusedSibling = yield* siblingMcp.call("t3_cp_captain_claim", {
+              taskId: data.tasks.prior,
+            });
+            assert.isTrue(refusedSibling.result?.isError ?? !!refusedSibling.error);
+          }
+          const disabled = yield* mcp(oldToken, false);
+          assert.notInclude(JSON.stringify(yield* disabled.list()), "t3_cp_captain_claim");
+          const client = yield* mcp(oldToken);
+          assert.equal(client.status, 200);
+          const tools = (yield* client.list()).result.tools;
+          assert.deepEqual(tools.map((tool: { name: string }) => tool.name).sort(), [
+            "t3_cp_captain_claim",
+            "t3_cp_captain_pull",
+          ]);
+          if (custody) {
+            for (const name of [
+              "delegate_task",
+              "preview_open",
+              "t3_thread_launch",
+              "t3_background_wait",
+              "t3_worktree_handoff",
+              "schedule_task",
+            ]) {
+              const refused = yield* client.call(name, {});
+              assert.isTrue(refused.result?.isError ?? !!refused.error);
+            }
+          }
+          assert.deepEqual(
+            Object.keys(
+              tools.find((tool) => tool.name === "t3_cp_captain_claim")!.inputSchema.properties,
+            ).sort(),
+            ["expectedRevision", "taskId"],
+          );
+          const response = yield* client.call("t3_cp_captain_claim", {
+            taskId: data.tasks.prior,
+          });
+          const prior = yield* decodeCaptainResult(
+            response.result?.structuredContent ?? JSON.parse(response.result!.content[0]!.text),
+          );
+          assert.equal(prior.outcome, "CLAIMED");
+          assert.isString(prior.claim_id);
+          const forged = yield* client.call("t3_cp_captain_pull", { generation: 1 });
+          assert.include(JSON.stringify(forged.result ?? forged.error), "Unknown argument");
+          const wrongRevision = yield* client.call("t3_cp_captain_claim", {
+            taskId: data.tasks.claude,
+            expectedRevision: 1000,
+          });
+          assert.include(JSON.stringify(wrongRevision.result), "expected revision 1000");
+          const oldCaller = yield* dispatchCaptainAcquisition(
+            captain,
+            (c: CaptainClaimContext) => Effect.succeed(c),
+            claim(data.tasks.codex),
+          ).pipe(Effect.provideService(McpInvocationContext, caller));
+          assert.equal(oldCaller.callerObservation?.generation, 1);
+
+          yield* Ref.set(quota, "EXHAUSTED");
+          const exhausted = yield* result(yield* yield* dispatch(caller, claim(data.tasks.claude)));
+          assert.equal(exhausted.outcome, "REFUSED");
+          assert.include(exhausted.reason, "quota unavailable");
+
+          yield* Deferred.succeed(claudeRelease, undefined);
+          yield* waitForIdle(origin.thread);
+          const sql = yield* SqlClient.SqlClient;
+          // Refuse the receipt write inside the real SQLite command transaction.
+          yield* sql`CREATE TRIGGER fixture_stop_switch BEFORE UPDATE OF result_sequence ON orchestration_command_receipts
+            WHEN NEW.command_type = 'provider.switch'
+            BEGIN SELECT RAISE(ABORT, 'fixture pre-commit interruption'); END`;
+          const interrupted = yield* Effect.result(adapter.switchTo("codex"));
+          assert.equal(interrupted._tag, "Failure");
+          assert.equal((yield* adapter.bindingState()).binding?.pending, true);
+          assert.isUndefined(yield* admitted.resolve(oldToken));
+          assert.deepEqual(
+            yield* sql`SELECT command_id FROM orchestration_command_receipts
+            WHERE command_id = ${expectedId}`,
+            [],
+          );
+          assert.deepEqual(
+            yield* sql`SELECT command_id FROM orchestration_events
+            WHERE command_id = ${expectedId}`,
+            [],
+          );
+          assert.deepEqual(
+            yield* sql`SELECT command_id FROM orchestration_v2_effect_outbox
+            WHERE command_id = ${expectedId}`,
+            [],
+          );
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(origin.thread)).thread.providerInstanceId,
+            routes.claude,
+          );
+          assert.deepInclude(yield* adapter.reconcile, { status: "pending" });
+          assert.equal((yield* Effect.result(adapter.resumePending))._tag, "Failure");
+          yield* sql`DROP TRIGGER fixture_stop_switch`;
+          return { oldCaller, oldToken, prior };
+        });
+        const priorPhase =
+          !custody || custody.phase === "prepare"
+            ? yield* prepare.pipe(Effect.provide(yield* phase()))
+            : undefined;
+        if (custody?.phase === "prepare") return;
+
+        const resume = Effect.gen(function* () {
+          const { adapter } = yield* services(true);
+          const sql = yield* SqlClient.SqlClient;
+          assert.deepEqual(
+            yield* sql`SELECT command_id FROM orchestration_command_receipts
+            WHERE command_id = ${expectedId}`,
+            [],
+          );
+          assert.deepInclude(yield* adapter.reconcile, { status: "pending" });
+          yield* verifyCustody();
+          assert.equal((yield* Effect.result(adapter.resumePending))._tag, "Failure");
+          assert.deepEqual(
+            yield* sql`SELECT command_id, status FROM orchestration_command_receipts
+            WHERE command_id = ${expectedId}`,
+            [{ command_id: expectedId, status: "accepted" }],
+          );
+          assert.deepInclude((yield* adapter.bindingState()).binding, {
+            generation: 2,
+            pending: true,
+          });
+        });
+        if (!custody || custody.phase === "resume") {
+          yield* resume.pipe(Effect.provide(yield* phase()));
+        }
+        if (custody?.phase === "resume") return;
+
+        const second = yield* phase();
+        yield* Effect.gen(function* () {
+          const { adapter, wake, token, scope, dispatch, admitted, mcp, result, worker } =
+            yield* services(true);
+          if (custody) {
+            const sql = yield* SqlClient.SqlClient;
+            assert.deepEqual(
+              yield* sql`SELECT command_id, status FROM orchestration_command_receipts
+                WHERE command_id = ${expectedId}`,
+              [{ command_id: expectedId, status: "accepted" }],
+            );
+          }
+          assert.deepInclude(yield* adapter.reconcile, { status: "active" });
+          assert.deepEqual((yield* adapter.bindingState()).binding, {
+            ...routesToGeneration("codex", 2),
+            pending: false,
+          });
+          yield* wake("scheduled Codex wake", true, true);
+          yield* Deferred.await(codexReady);
+          const codexMcp = yield* mcp(yield* token());
+          if (custody) {
+            const oldToken = yield* Effect.promise(() =>
+              NodeFSP.readFile(custody.home + "/old-session-fixture", "utf8"),
+            );
+            assert.equal((yield* mcp(oldToken)).status, 401);
+          }
+          yield* verifyCustody();
+          if (priorPhase) {
+            const { oldCaller, oldToken, prior } = priorPhase;
+            assert.isUndefined(yield* admitted.resolve(oldToken));
+            assert.equal((yield* mcp(oldToken)).status, 401);
+
+            // The old observation is still fresh. The generation mismatch must deny it.
+            assert.isBelow(
+              DateTime.toEpochMillis(yield* DateTime.now) -
+                Date.parse(oldCaller.callerObservation!.observed_at),
+              30_000,
+            );
+            const delayed = yield* result(
+              yield* yield* adapter.prepareAcquisition(oldCaller, claim(data.tasks.codex)),
+            );
+            assert.equal(delayed.outcome, "REFUSED");
+            assert.include(delayed.reason, "expired or invalid");
+            const continuation = yield* result(
+              yield* yield* adapter.prepareAcquisition(oldCaller, claim(data.tasks.prior)),
+            );
+            assert.deepInclude(continuation, {
+              continued: true,
+              claim_id: prior.claim_id!,
+              claim_term: 1,
+            });
+          }
+          const pullResponse = yield* codexMcp.call("t3_cp_captain_pull", {});
+          const pulled = yield* decodeCaptainResult(
+            pullResponse.result?.structuredContent ??
+              JSON.parse(pullResponse.result!.content[0]!.text),
+          );
+          assert.deepInclude(pulled, {
+            outcome: "CLAIMED",
+            task_id: data.tasks.codex,
+            claim_term: 1,
+          });
+
+          yield* Deferred.succeed(codexRelease, undefined);
+          yield* waitForIdle(origin.thread);
+          yield* worker.drain();
+          yield* Ref.set(quota, "AVAILABLE");
+          const rollbackId = captainSwitchCommandId(stage1.config, routesToGeneration("claude", 3));
+          assert.notEqual(rollbackId, expectedId);
+          const rollbackReply = yield* Effect.result(adapter.switchTo("claude"));
+          assert.equal(rollbackReply._tag, "Failure");
+          if (rollbackReply._tag === "Failure") {
+            assert.equal(rollbackReply.failure.reason, "Synthetic lost switch reply.");
+          }
+          const sql = yield* SqlClient.SqlClient;
+          const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          yield* maintenance.pruneEventStore();
+          yield* sql`UPDATE orchestration_v2_projection_metadata
+            SET updated_at = '2000-01-01T00:00:00.000Z' WHERE projection_name = ${EVENT_LOG_PRUNE_MARK}`;
+          yield* sql`UPDATE orchestration_v2_effect_outbox SET completed_at = '2000-01-01T00:00:00.000Z'
+            WHERE status = 'succeeded'`;
+          assert.isAbove((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
+          assert.isAbove(yield* outbox.pruneSettled, 0);
+          const detachEffects = (yield* outbox.listByCommandId(rollbackId)).filter(
+            (effect) => effect.request.type === "provider-session.detach",
+          );
+          assert.lengthOf(detachEffects, 1);
+          const detach = detachEffects[0]!.id;
+          yield* outbox.awaitSettled(detach).pipe(Effect.timeout("5 seconds"));
+          // The effective route alone cannot publish while a detach receipt is unconfirmed.
+          yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'cancelled' WHERE effect_id = ${detach}`;
+          assert.deepInclude(yield* adapter.reconcile, { status: "pending" });
+          assert.equal((yield* adapter.bindingState()).binding?.pending, true);
+          assert.equal((yield* Effect.result(adapter.resumePending))._tag, "Failure");
+          yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'succeeded' WHERE effect_id = ${detach}`;
+          assert.deepInclude(yield* adapter.reconcile, { status: "active" });
+          assert.deepEqual((yield* adapter.bindingState()).binding, {
+            ...routesToGeneration("claude", 3),
+            pending: false,
+          });
+          yield* wake("scheduled Claude rollback wake", true);
+          if (priorPhase) {
+            const sameProviderOld = yield* result(
+              yield* yield* adapter.prepareAcquisition(
+                priorPhase.oldCaller,
+                claim(data.tasks.claude),
+              ),
+            );
+            assert.equal(sameProviderOld.outcome, "REFUSED");
+            assert.isUndefined(yield* admitted.resolve(priorPhase.oldToken));
+          }
+          const claudeCaller = yield* scope(yield* token());
+          const final = yield* result(
+            yield* yield* dispatch(claudeCaller, claim(data.tasks.claude)),
+          );
+          assert.deepInclude(final, { outcome: "CLAIMED", claim_term: 1 });
+          assert.deepEqual(
+            (yield* Ref.get(capturedTurns)).map((turn) => [turn.threadId, turn.driver]),
+            [
+              ...(custody ? [] : [[origin.thread, CLAUDE_DRIVER]]),
+              [origin.thread, CODEX_DRIVER],
+              [origin.thread, CLAUDE_DRIVER],
+            ],
+          );
+        }).pipe(Effect.provide(second));
+
+        function routesToGeneration(provider: "claude" | "codex", generation: number) {
+          return { provider, instance: routes[provider], generation };
+        }
+      }),
+  );
+
+  it.live(
+    "fences alternate captain ingress and wakes the same thread after switch and rollback",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("captain-stage1");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const reservationRead = yield* Deferred.make<void>();
+        const resumeSwitch = yield* Deferred.make<void>();
+        const ordinary = ThreadId.make("thread:ordinary");
+        const origin = {
+          seat: "fixture-captain",
+          enrollment: "fixture-enrollment",
+          environment: EnvironmentId.make("fixture-env"),
+          thread: threadId,
+          parent: null,
+        } as const;
+        const credential = Redacted.make("synthetic-controller-credential");
+        const initial = {
+          generation: 1,
+          provider: "claude",
+          instance: CLAUDE_MODEL_SELECTION.instanceId,
+        } as const;
+        const codex = {
+          generation: 2,
+          provider: "codex",
+          instance: CODEX_MODEL_SELECTION.instanceId,
+        } as const;
+        const rollback = { ...initial, generation: 3 } as const;
+        const reservation = yield* Ref.make<
+          typeof origin &
+            (typeof initial | typeof codex | typeof rollback) & {
+              readonly phase: "pending" | "active";
+            }
+        >({ ...origin, ...initial, phase: "active" });
+        const pauseRead = yield* Ref.make(false);
+        const adapters = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: initial.instance,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "Claude response", 3: "Claude rollback" },
+            capturedTurns,
+          }),
+          makeTestAdapter({
+            instanceId: codex.instance,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 2: "Codex response" },
+            capturedTurns,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const captain = orchestrator.captainProviderSwitch!;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("captain:ordinary:create"),
+            threadId: ordinary,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Ordinary",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          const { thread } = yield* orchestrator.getThreadProjection(ordinary);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("captain:seed"),
+                type: "thread.created",
+                threadId,
+                providerInstanceId: initial.instance,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...thread,
+                  id: threadId,
+                  lineage: { ...thread.lineage, rootThreadId: threadId },
+                },
+              },
+            ],
+          });
+          const send = (key: string, selection?: ModelSelection) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`captain:${key}`),
+              threadId,
+              messageId: MessageId.make(`captain:${key}`),
+              createdBy: "user",
+              creationSource: "web",
+              text: key,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              ...(selection === undefined ? {} : { modelSelection: selection }),
+            });
+          const picker = (target: ThreadId) =>
+            orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`captain:picker:${target}`),
+              threadId: target,
+              modelSelection: target === threadId ? CLAUDE_MODEL_SELECTION : CODEX_MODEL_SELECTION,
+            });
+          assert.equal((yield* captain.readThread(credential))?.generation, 1);
+          const rawSwitch = yield* Effect.result(
+            orchestrator.dispatch({
+              type: "provider.switch",
+              commandId: CommandId.make("captain:raw-switch"),
+              threadId,
+              modelSelection: CODEX_MODEL_SELECTION,
+            }),
+          );
+          assert.equal(rawSwitch._tag, "Failure");
+          const earlyOverride = yield* Effect.result(send("early override", CODEX_MODEL_SELECTION));
+          assert.equal(earlyOverride._tag, "Failure");
+          yield* send("initial");
+          yield* waitForIdle(threadId);
+          yield* worker.drain();
+
+          yield* Ref.set(reservation, { ...origin, ...codex, phase: "pending" });
+          yield* Ref.set(pauseRead, true);
+          const switching = yield* Effect.forkChild(
+            captain.switchRoute(credential, initial, codex, CODEX_MODEL_SELECTION),
+          );
+          yield* Deferred.await(reservationRead);
+          const pickerStarted = yield* Deferred.make<void>();
+          const sendStarted = yield* Deferred.make<void>();
+          const alternatePicker = yield* Effect.forkChild(
+            Deferred.succeed(pickerStarted, undefined).pipe(
+              Effect.andThen(Effect.result(picker(threadId))),
+            ),
+          );
+          const alternateSend = yield* Effect.forkChild(
+            Deferred.succeed(sendStarted, undefined).pipe(
+              Effect.andThen(Effect.result(send("alternate", CLAUDE_MODEL_SELECTION))),
+            ),
+          );
+          yield* Deferred.await(pickerStarted);
+          yield* Deferred.await(sendStarted);
+          yield* Deferred.succeed(resumeSwitch, undefined);
+          yield* Fiber.join(switching);
+          assert.equal((yield* Fiber.join(alternatePicker))._tag, "Failure");
+          assert.equal((yield* Fiber.join(alternateSend))._tag, "Failure");
+          yield* worker.drain();
+
+          const codexReadback = yield* captain.readThread(credential);
+          assert.deepInclude(codexReadback, { origin, ...codex });
+          assert.isTrue(Number.isFinite(Date.parse(codexReadback!.observed_at)));
+          yield* Ref.set(reservation, { ...origin, ...codex, phase: "active" });
+          yield* send("wake under codex");
+          yield* waitForIdle(threadId);
+          yield* worker.drain();
+
+          yield* Ref.set(reservation, { ...origin, ...rollback, phase: "pending" });
+          yield* captain.switchRoute(credential, codex, rollback, CLAUDE_MODEL_SELECTION);
+          yield* worker.drain();
+          assert.deepInclude(yield* captain.readThread(credential), { origin, ...rollback });
+          yield* Ref.set(reservation, { ...origin, ...rollback, phase: "active" });
+          yield* send("wake after rollback");
+          yield* waitForIdle(threadId);
+          yield* worker.drain();
+          const turns = yield* Ref.get(capturedTurns);
+          assert.deepEqual(
+            turns.map(({ threadId, driver }) => [threadId, driver]),
+            [
+              [threadId, CLAUDE_DRIVER],
+              [threadId, CODEX_DRIVER],
+              [threadId, CLAUDE_DRIVER],
+            ],
+          );
+          yield* picker(ordinary);
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(ordinary)).thread.providerInstanceId,
+            codex.instance,
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "captain-stage1",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              adapters,
+              {
+                captainSwitch: {
+                  origin,
+                  initial,
+                  routes: { claude: initial.instance, codex: codex.instance },
+                  receiptKey: Redacted.make("synthetic-fixture-receipt-key"),
+                  controllerCredential: credential,
+                  readReservation: () =>
+                    Effect.gen(function* () {
+                      if (yield* Ref.getAndSet(pauseRead, false)) {
+                        yield* Deferred.succeed(reservationRead, undefined);
+                        yield* Deferred.await(resumeSwitch);
+                      }
+                      return yield* Ref.get(reservation);
+                    }),
+                },
+              },
+            ),
+          ),
+        );
+      }),
+  );
+
   it.live.each([
     "compact-native",
     "compact-legacy",

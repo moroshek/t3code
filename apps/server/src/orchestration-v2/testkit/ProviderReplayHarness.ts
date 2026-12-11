@@ -1,3 +1,5 @@
+import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import type { CaptainSwitchConfig } from "../CaptainProviderSwitch.ts";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -25,6 +27,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../ThreadManagementService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { McpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../../mcp/McpSessionRegistry.testkit.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
@@ -209,6 +212,7 @@ export function runOrchestratorV2ProviderReplayScenario<
       SqlClient.SqlClient,
       MigrationError | PlatformError.PlatformError | SqlError
     >;
+    readonly captainSwitch?: CaptainSwitchConfig;
     readonly runEffectWorker?: boolean;
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
@@ -255,6 +259,7 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
       SqlClient.SqlClient,
       MigrationError | PlatformError.PlatformError | SqlError
     >;
+    readonly captainSwitch?: CaptainSwitchConfig;
     readonly runEffectWorker?: boolean;
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
@@ -292,6 +297,8 @@ export function layerWithRegistry<Error>(
       SqlClient.SqlClient,
       MigrationError | PlatformError.PlatformError | SqlError
     >;
+    readonly captainSwitch?: CaptainSwitchConfig;
+    readonly mcpRegistry?: McpSessionRegistry["Service"];
     readonly runEffectWorker?: boolean;
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
@@ -308,6 +315,7 @@ export function layerWithRegistry<Error>(
   } = {},
 ): Layer.Layer<
   | Orchestrator.OrchestratorV2
+  | McpProviderSessions.McpProviderSessions
   | EffectOutbox.EffectOutboxV2
   | EffectWorker.OrchestrationEffectWorkerV2
   | EventSink.EventSinkV2
@@ -392,7 +400,11 @@ export function layerWithRegistry<Error>(
   const layerCommandReceiptStoreProvided = CommandReceiptStore.layer.pipe(
     Layer.provide(layerDatabase),
   );
-  const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
+  const eventIngestor =
+    options.captainSwitch === undefined
+      ? ProviderEventIngestor.layer
+      : ProviderEventIngestor.layerForCaptain(options.captainSwitch.origin.thread);
+  const layerProviderEventIngestorProvided = eventIngestor.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)(
@@ -443,8 +455,12 @@ export function layerWithRegistry<Error>(
   const layerCommandOutputHubProvided = CommandOutputRecorder.layer.pipe(
     Layer.provide(Layer.merge(layerEventSinkProvided, layerStores)),
   );
+  const layerMcpRegistry =
+    options.mcpRegistry === undefined
+      ? McpSessionRegistryTestkit.layer
+      : Layer.succeed(McpSessionRegistry, options.mcpRegistry);
   const layerProviderSessionManagerProvided = ProviderSessionManager.layerWithOptions({
-    configureMcp: false,
+    configureMcp: options.mcpRegistry !== undefined,
   }).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -453,7 +469,7 @@ export function layerWithRegistry<Error>(
         layerEventSinkProvided,
         IdAllocator.layer,
         McpProviderSessions.layer,
-        McpSessionRegistryTestkit.layer,
+        layerMcpRegistry,
         layerProviderEventIngestorProvided,
         layerStores,
         ProviderInstallationGate.layer,
@@ -547,7 +563,22 @@ export function layerWithRegistry<Error>(
       }),
     }),
   );
-  const layerOrchestratorProvided = Orchestrator.layer.pipe(
+  const captain = options.captainSwitch;
+  const orchestratorLayer =
+    captain === undefined
+      ? Orchestrator.layer
+      : Orchestrator.captainSwitchLayer(captain).pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.succeed(ServerEnvironmentIdentity, {
+                getEnvironmentId: Effect.succeed(captain.origin.environment),
+              }),
+              Layer.merge(McpProviderSessions.layer, layerMcpRegistry),
+            ),
+          ),
+          Layer.orDie,
+        );
+  const layerOrchestratorProvided = orchestratorLayer.pipe(
     Layer.provide(
       Layer.mergeAll(
         layerCheckpointServiceProvided,
@@ -614,6 +645,7 @@ export function layerWithRegistry<Error>(
   );
   const layerReplayRuntime = Layer.mergeAll(
     layerEffectOutboxProvided,
+    McpProviderSessions.layer,
     layerOrchestratorProvided,
     layerProviderSessionManagerProvided,
     layerEffectWorkerProvided,

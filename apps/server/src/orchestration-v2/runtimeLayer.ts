@@ -1,3 +1,6 @@
+import * as DefaultWorktree from "../workspace/restoreMissingWorktree.ts";
+import * as Effect from "effect/Effect";
+import type { CaptainSwitchConfig } from "./CaptainProviderSwitch.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -123,150 +126,210 @@ export const layerProjectService = ProjectService.layer.pipe(
   ),
 );
 
-const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerEventSink,
-      IdAllocator.layer,
-      ProjectionStore.layer,
-      ThreadCommandExecutor.layer,
-      GitVcsDriver.layer,
-    ),
+const defaultRuntimeParts = {
+  adapters: ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+  ingestor: ProviderEventIngestor.layer,
+  orchestrator: Orchestrator.layer,
+  worktreeRestore: layerThreadWorktreeRestore,
+  mcpAppModelContext: McpAppModelContext.layer,
+  threadManagement: ThreadManagementService.layerWithLegacyImporter.pipe(
+    Layer.provide(layerLegacyV1ThreadImporterProvided),
   ),
-);
+};
 
-const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
-  Layer.provide(Layer.merge(IdAllocator.layer, layerWorkspaceFoldersProvided)),
-);
-const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
-  Layer.provide(IdAllocator.layer),
-);
-
-const layerProviderSwitchServiceProvided = ProviderSwitchService.layer.pipe(
-  Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
-);
-
-const layerCommandOutputHubProvided = CommandOutputHub.layer.pipe(
-  Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer)),
-);
-
-const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerCommandOutputHubProvided,
-      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
-      layerEventSink,
-      IdAllocator.layer,
-      layerProviderEventIngestorProvided,
-      ProjectionStore.layer,
-      ProviderInstallationGate.layer,
+function makeRuntimeParts<AR, AE, OR, OE, WR, WE, MR, ME, TR, TE>(input: {
+  readonly adapters: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2, AE, AR>;
+  readonly ingestor: typeof ProviderEventIngestor.layer;
+  readonly orchestrator: Layer.Layer<Orchestrator.OrchestratorV2, OE, OR>;
+  readonly mcpAppModelContext: Layer.Layer<McpAppModelContext.McpAppModelContext, ME, MR>;
+  readonly threadManagement: Layer.Layer<ThreadManagementService.ThreadManagementService, TE, TR>;
+  readonly worktreeRestore: Layer.Layer<
+    import("../workspace/restoreMissingWorktree.ts").ThreadWorktreeRestore,
+    WE,
+    WR
+  >;
+}) {
+  const layerProviderEventIngestorProvided = input.ingestor.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerEventSink,
+        IdAllocator.layer,
+        ProjectionStore.layer,
+        ThreadCommandExecutor.layer,
+        GitVcsDriver.layer,
+      ),
     ),
-  ),
-);
+  );
 
-const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
-  Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
-);
+  const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
+    Layer.provide(Layer.merge(IdAllocator.layer, layerWorkspaceFoldersProvided)),
+  );
+  const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
+    Layer.provide(IdAllocator.layer),
+  );
 
-const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      McpAppModelContext.layer,
-      PreviewAgentActivity.layer,
-      layerCheckpointServiceProvided,
-      layerEventSink,
-      IdAllocator.layer,
-      layerProviderEventIngestorProvided,
-      TurnItemPositionStore.layer,
-      ThreadCommandExecutor.layer,
-    ),
-  ),
-);
+  const layerProviderSwitchServiceProvided = ProviderSwitchService.layer.pipe(
+    Layer.provide(input.adapters),
+  );
 
-const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerContextHandoffServiceProvided,
-      layerEventSink,
-      IdAllocator.layer,
-      ProjectionStore.layer,
-      layerProviderSessionManagerProvided,
-      layerProviderAuthServiceProvided,
-      layerRunExecutionServiceProvided,
-      layerRuntimePolicyProvided,
-      TurnItemPositionStore.layer,
-      // The same instance as thread management's, which hands over send-time recreations.
-      layerThreadWorktreeRestore,
-    ),
-  ),
-);
+  const layerCommandOutputHubProvided = CommandOutputHub.layer.pipe(
+    Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer)),
+  );
 
-const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerEventSink,
-      McpAppModelContext.layer,
-      ProjectionStore.layer,
-      layerProviderSessionManagerProvided,
+  const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerCommandOutputHubProvided,
+        input.adapters,
+        layerEventSink,
+        IdAllocator.layer,
+        layerProviderEventIngestorProvided,
+        ProjectionStore.layer,
+        ProviderInstallationGate.layer,
+      ),
     ),
-  ),
-);
-const layerRuntimeRequestServiceProvided = RuntimeRequestService.layer.pipe(
-  Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
-);
-const layerCheckpointRollbackServiceProvided = CheckpointRollbackService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      ProjectStore.layer,
-      layerCheckpointServiceProvided,
-      layerEventSink,
-      IdAllocator.layer,
-      ProjectionStore.layer,
-      layerProviderSessionManagerProvided,
-      ThreadCommandExecutor.layer,
-      layerRuntimePolicyProvided,
-    ),
-  ),
-);
-const layerCheckpointCaptureServiceProvided = CheckpointCaptureService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerCheckpointServiceProvided,
-      layerEventSink,
-      IdAllocator.layer,
-      ProjectionStore.layer,
-      ThreadCommandExecutor.layer,
-    ),
-  ),
-);
-const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
-  Layer.provide(Layer.merge(layerCheckpointCaptureServiceProvided, ProjectionStore.layer)),
-);
+  );
 
-const layerOrchestratorProvided = Orchestrator.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerCheckpointServiceProvided,
-      CommandPolicy.layer,
-      layerStores,
-      layerEventSink,
-      layerCommandReceiptStoreProvided,
-      layerContextHandoffServiceProvided,
-      IdAllocator.layer,
-      ProjectStore.layer,
-      TaskFolderStore.layer,
-      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
-      // Reuse the continuation worker's layer reference so memoization shares one request queue.
-      ProviderContinuationRequests.layer,
-      layerProviderEventIngestorProvided,
-      layerRuntimePolicyProvided,
-      layerProviderSessionManagerProvided,
-      layerProviderSwitchServiceProvided,
-      layerRunExecutionServiceProvided,
-      ThreadForkService.layer,
+  const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
+    Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
+  );
+
+  const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        input.mcpAppModelContext,
+        PreviewAgentActivity.layer,
+        layerCheckpointServiceProvided,
+        layerEventSink,
+        IdAllocator.layer,
+        layerProviderEventIngestorProvided,
+        TurnItemPositionStore.layer,
+        ThreadCommandExecutor.layer,
+      ),
     ),
-  ),
-);
+  );
+
+  const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerContextHandoffServiceProvided,
+        layerEventSink,
+        IdAllocator.layer,
+        ProjectionStore.layer,
+        layerProviderSessionManagerProvided,
+        layerProviderAuthServiceProvided,
+        layerRunExecutionServiceProvided,
+        layerRuntimePolicyProvided,
+        TurnItemPositionStore.layer,
+        // The same instance as thread management's, which hands over send-time recreations.
+        input.worktreeRestore,
+      ),
+    ),
+  );
+
+  const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerEventSink,
+        input.mcpAppModelContext,
+        ProjectionStore.layer,
+        layerProviderSessionManagerProvided,
+      ),
+    ),
+  );
+  const layerRuntimeRequestServiceProvided = RuntimeRequestService.layer.pipe(
+    Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
+  );
+  const layerCheckpointRollbackServiceProvided = CheckpointRollbackService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectStore.layer,
+        layerCheckpointServiceProvided,
+        layerEventSink,
+        IdAllocator.layer,
+        ProjectionStore.layer,
+        layerProviderSessionManagerProvided,
+        ThreadCommandExecutor.layer,
+        layerRuntimePolicyProvided,
+      ),
+    ),
+  );
+  const layerCheckpointCaptureServiceProvided = CheckpointCaptureService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerCheckpointServiceProvided,
+        layerEventSink,
+        IdAllocator.layer,
+        ProjectionStore.layer,
+        ThreadCommandExecutor.layer,
+      ),
+    ),
+  );
+  const layerRunFinalizationServiceProvided = RunFinalizationService.layer.pipe(
+    Layer.provide(Layer.merge(layerCheckpointCaptureServiceProvided, ProjectionStore.layer)),
+  );
+
+  const layerOrchestratorProvided = input.orchestrator.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerCheckpointServiceProvided,
+        CommandPolicy.layer,
+        layerStores,
+        layerEventSink,
+        layerCommandReceiptStoreProvided,
+        layerContextHandoffServiceProvided,
+        IdAllocator.layer,
+        ProjectStore.layer,
+        TaskFolderStore.layer,
+        input.adapters,
+        // Reuse the continuation worker's layer reference so memoization shares one request queue.
+        ProviderContinuationRequests.layer,
+        layerProviderEventIngestorProvided,
+        layerRuntimePolicyProvided,
+        layerProviderSessionManagerProvided,
+        layerProviderSwitchServiceProvided,
+        layerRunExecutionServiceProvided,
+        ThreadForkService.layer,
+      ),
+    ),
+  );
+
+  const layerThreadManagementProvided = input.threadManagement.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerCommandReceiptStoreProvided,
+        layerProviderSessionManagerProvided,
+        input.worktreeRestore,
+      ),
+    ),
+  );
+  return {
+    layerOrchestratorProvided,
+    layerThreadManagementProvided,
+    layerCommandOutputHubProvided,
+    layerProviderSessionManagerProvided,
+    layerProviderAuthServiceProvided,
+    layerProviderTurnStartServiceProvided,
+    layerProviderTurnControlServiceProvided,
+    layerRuntimeRequestServiceProvided,
+    layerCheckpointRollbackServiceProvided,
+    layerRunFinalizationServiceProvided,
+  };
+}
+
+const {
+  layerOrchestratorProvided,
+  layerThreadManagementProvided,
+  layerCommandOutputHubProvided,
+  layerProviderSessionManagerProvided,
+  layerProviderAuthServiceProvided,
+  layerProviderTurnStartServiceProvided,
+  layerProviderTurnControlServiceProvided,
+  layerRuntimeRequestServiceProvided,
+  layerCheckpointRollbackServiceProvided,
+  layerRunFinalizationServiceProvided,
+} = makeRuntimeParts(defaultRuntimeParts);
 
 // One scanner serves the wizard's scan and imports, so imports can reuse its candidates.
 const layerAgentSessionScannerProvided = AgentSessionScanner.layer.pipe(
@@ -288,17 +351,6 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
   ),
 );
 
-const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImporter.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerOrchestratorProvided,
-      layerLegacyV1ThreadImporterProvided,
-      layerCommandReceiptStoreProvided,
-      layerProviderSessionManagerProvided,
-      layerThreadWorktreeRestore,
-    ),
-  ),
-);
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
   // Whether a thread came from a linked environment, which skips setup.
@@ -469,3 +521,85 @@ export const layerProduction = Layer.mergeAll(
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),
 );
+
+/** Canonical runtime parts for the separately served captain. No registry discovery or admin. */
+export function layerForCaptain<AE, AR>(
+  config: CaptainSwitchConfig,
+  adapters: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2, AE, AR>,
+  workspace: string,
+) {
+  const parts = makeRuntimeParts({
+    adapters,
+    ingestor: ProviderEventIngestor.layerForCaptain(config.origin.thread, true),
+    orchestrator: Orchestrator.captainSwitchLayer(config),
+    mcpAppModelContext: McpAppModelContext.layerEmpty,
+    threadManagement: ThreadManagementService.layer,
+    worktreeRestore: Layer.succeed(DefaultWorktree.ThreadWorktreeRestore, {
+      restore: Effect.fn("CaptainWorktree.restore")(() => Effect.void),
+      takeRecreated: Effect.fn("CaptainWorktree.takeRecreated")(() => Effect.undefined),
+    }),
+  });
+  const effectWorker = EffectWorker.layer.pipe(
+    Layer.provide(
+      Layer.merge(
+        layerStores,
+        EffectWorker.layerExecutor.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              parts.layerRunFinalizationServiceProvided,
+              parts.layerCheckpointRollbackServiceProvided,
+              parts.layerProviderSessionManagerProvided,
+              parts.layerProviderTurnControlServiceProvided,
+              parts.layerProviderTurnStartServiceProvided,
+              parts.layerRuntimeRequestServiceProvided,
+              Layer.succeed(ThreadTitleRegenerationService.ThreadTitleRegenerationService, {
+                execute: Effect.fn("CaptainTitle.execute")(() => Effect.void),
+              }),
+              parts.layerThreadManagementProvided,
+              ProjectionStore.layer,
+              layerProjectionMaintenanceProvided,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return Layer.mergeAll(
+    parts.layerOrchestratorProvided,
+    parts.layerThreadManagementProvided,
+    parts.layerProviderSessionManagerProvided,
+    effectWorker,
+    ProviderContinuationService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ProviderContinuationRequests.layer,
+          parts.layerThreadManagementProvided,
+          IdAllocator.layer,
+        ),
+      ),
+    ),
+    ProviderRuntimeRecoveryService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          effectWorker,
+          layerStores,
+          layerEventSink,
+          IdAllocator.layer,
+          ProjectionStore.layer,
+        ),
+      ),
+    ),
+    layerEventInfrastructure,
+    EffectOutbox.layer,
+  ).pipe(
+    Layer.provide(
+      Layer.merge(
+        Layer.succeed(ProviderTurnStartService.CaptainTurnWorkspace, {
+          threadId: config.origin.thread,
+          path: workspace,
+        }),
+        Layer.succeed(ProviderSessionManager.CaptainSessionThread, config.origin.thread),
+      ),
+    ),
+  );
+}

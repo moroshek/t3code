@@ -1,3 +1,4 @@
+import { CaptainFixtureLaunchConfig } from "../../provider/CaptainFixtureLaunch.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -2039,31 +2040,61 @@ export const layerAppServerClientFactory: Layer.Layer<
 > = Layer.effect(
   CodexAppServerClientFactory,
   Effect.gen(function* () {
+    const fixture = yield* CaptainFixtureLaunchConfig;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
 
+    const defaultAppServerCommand = Effect.fnUntraced(function* (
+      input: Parameters<CodexAppServerClientFactoryShape["open"]>[0],
+    ) {
+      const environment = {
+        ...codexAppServerEnvironment(input.environment),
+        ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
+      };
+      const binaryPath = input.settings.binaryPath || "codex";
+      const args = yield* resolveCodexAppServerArgs({
+        binaryPath,
+        launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+        cwd: yield* HostProcess.WorkingDirectory,
+        environment,
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      return yield* makeCodexAppServerSpawnCommand({
+        command: binaryPath,
+        args,
+        env: environment,
+        threadId: input.threadId,
+      });
+    });
+
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
         const scope = yield* Scope.Scope;
-        const environment = {
-          ...codexAppServerEnvironment(input.environment),
-          ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
-        };
-        const binaryPath = input.settings.binaryPath || "codex";
-        const args = yield* resolveCodexAppServerArgs({
-          binaryPath,
-          launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
-          cwd: yield* HostProcess.WorkingDirectory,
-          environment,
-        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-        const command = yield* makeCodexAppServerSpawnCommand({
-          command: binaryPath,
-          args,
-          env: environment,
-          threadId: input.threadId,
-        }).pipe(Effect.provideService(AgentScope, agentScope));
+        if (
+          fixture !== undefined &&
+          (input.threadId !== fixture.threadId ||
+            input.instanceId !== fixture.codexInstanceId ||
+            input.runtimePolicy.cwd !== fixture.workspace ||
+            input.runtimePolicy.workspace !== undefined)
+        ) {
+          return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver: CODEX_PROVIDER,
+            providerSessionId: input.providerSessionId,
+            cause: new Error("Session outside the captain launch fixture."),
+          });
+        }
+        const command =
+          fixture === undefined
+            ? yield* defaultAppServerCommand(input).pipe(
+                Effect.provideService(AgentScope, agentScope),
+              )
+            : ChildProcess.make(fixture.client, ["codex"], {
+                env: {},
+                extendEnv: false,
+                shell: false,
+                forceKillAfter: CODEX_APP_SERVER_FORCE_KILL_AFTER,
+              });
         const handle = yield* spawner.spawn(command).pipe(
           Effect.provideService(Scope.Scope, scope),
           Effect.mapError(

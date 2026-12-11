@@ -1,3 +1,4 @@
+import { CaptainFixtureLaunchConfig } from "../../provider/CaptainFixtureLaunch.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,
@@ -1649,6 +1650,21 @@ export function withoutClaudeCanUseToolShadowedWarning<A>(run: () => A): A {
   }
 }
 
+function matchesCaptainMcp(
+  servers: ClaudeQueryOptions["mcpServers"],
+  endpoint: string | undefined,
+): boolean {
+  if (servers === undefined) return true;
+  if (endpoint === undefined || Object.keys(servers).length !== 1) return false;
+  const server = servers[CLAUDE_T3_MCP_SERVER];
+  return (
+    server?.type === "http" &&
+    server.url === endpoint &&
+    Object.keys(server.headers ?? {}).length === 1 &&
+    /^Bearer [A-Za-z0-9_-]+$/.test(server.headers?.Authorization ?? "")
+  );
+}
+
 export const layerQueryRunner: Layer.Layer<
   ClaudeAgentSdkQueryRunner,
   never,
@@ -1660,6 +1676,7 @@ export const layerQueryRunner: Layer.Layer<
 > = Layer.effect(
   ClaudeAgentSdkQueryRunner,
   Effect.gen(function* () {
+    const fixture = yield* CaptainFixtureLaunchConfig;
     const random = yield* SecureRandom.SecureRandom;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const path = yield* Path.Path;
@@ -1743,6 +1760,23 @@ export const layerQueryRunner: Layer.Layer<
 
     // The open span below is the tracing boundary for both attempts.
     const openQuery = Effect.fnUntraced(function* (input: ClaudeAgentSdkQueryOpenInput) {
+      if (
+        fixture !== undefined &&
+        (input.threadId !== fixture.threadId ||
+          (input.options.cwd !== undefined && input.options.cwd !== fixture.workspace) ||
+          input.resume ||
+          input.options.resume !== undefined ||
+          input.options.resumeSessionAt !== undefined ||
+          input.options.forkSession ||
+          input.options.additionalDirectories?.some((dir) => dir !== fixture.workspace) ||
+          input.options.spawnClaudeCodeProcess !== undefined ||
+          !matchesCaptainMcp(input.options.mcpServers, fixture.mcpEndpoint))
+      ) {
+        return yield* queryRunnerError(
+          new Error("Operation unavailable in the captain launch fixture."),
+          "query",
+        );
+      }
       const protocolLogger = makeClaudeAgentSdkProtocolLogger({
         nativeEventLogger,
         threadId: input.threadId,
@@ -1785,9 +1819,17 @@ export const layerQueryRunner: Layer.Layer<
       }
       const queryOptions = {
         ...sdkOptions,
+        ...(fixture === undefined
+          ? {}
+          : {
+              cwd: fixture.workspace,
+              pathToClaudeCodeExecutable: fixture.claudeExecutable,
+              executableArgs: [],
+              executable: "node" as const,
+            }),
         ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
         env: {
-          ...(sdkOptions.env ?? hostEnvironment),
+          ...(fixture === undefined ? (sdkOptions.env ?? hostEnvironment) : {}),
           // The CLI would re-run a failed request by itself, then run the resume prompt as a second turn.
           ...(input.resume && !endsOnFailedRequest
             ? {
@@ -1801,7 +1843,9 @@ export const layerQueryRunner: Layer.Layer<
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
       const launch =
-        binaryPath === undefined || CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
+        fixture !== undefined ||
+        binaryPath === undefined ||
+        CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
           ? undefined
           : yield* agentScope.wrap({
               command: binaryPath,
@@ -1834,7 +1878,25 @@ export const layerQueryRunner: Layer.Layer<
       let descendants: ReturnType<typeof trackDescendants> | undefined;
       const spawnProcess =
         options.spawnClaudeCodeProcess ??
-        ((spawnOptions: ClaudeSpawnOptions) => {
+        ((spawnOptions: ClaudeSpawnOptions): ClaudeSpawnedProcess => {
+          if (fixture !== undefined) {
+            if (
+              spawnOptions.command !== fixture.claudeExecutable ||
+              spawnOptions.cwd !== fixture.workspace
+            ) {
+              throw new Error("Unexpected Claude SDK launch in the captain fixture.");
+            }
+            const child = NodeChildProcess.spawn(fixture.client, ["claude", ...spawnOptions.args], {
+              env: {},
+              signal: spawnOptions.signal,
+              stdio: "pipe",
+            });
+            stderrClosed = new Promise((resolve) => {
+              child.stderr.once("close", resolve);
+            });
+            child.stderr.setEncoding("utf8").on("data", appendStderr);
+            return child;
+          }
           if (platform !== "win32") {
             // Node can report "exit" before it has read the stderr the CLI wrote.
             let stderrDone = () => {};
@@ -1875,11 +1937,14 @@ export const layerQueryRunner: Layer.Layer<
         processExited = child.exitCode !== null || child.signalCode != null;
         processExit = new Promise<void>((resolve) => {
           if (processExited) resolve();
-          else
-            child.once("exit", () => {
+          else {
+            const settleExit = () => {
               processExited = true;
               resolve();
-            });
+            };
+            child.once("exit", settleExit);
+            if (fixture !== undefined) child.once("error", settleExit);
+          }
         });
         return child;
       };
@@ -2256,6 +2321,14 @@ export const layerQueryRunner: Layer.Layer<
         ).pipe(
           Effect.andThen(Queue.shutdown(promptQueue)),
           Effect.andThen(closeClaudeQuery(queryRuntime)),
+          Effect.andThen(
+            fixture === undefined
+              ? Effect.void
+              : Effect.promise(() => processExit ?? Promise.resolve()).pipe(
+                  Effect.timeout("10 seconds"),
+                  Effect.mapError((cause) => queryRunnerError(cause, "close")),
+                ),
+          ),
           Effect.tap(() =>
             logProtocolEvent({
               direction: "outgoing",
@@ -2291,6 +2364,12 @@ export const layerQueryRunner: Layer.Layer<
       forkSession: Effect.fn("ClaudeAgentSdkQueryRunner.forkSession")(function* (
         input: ClaudeAgentSdkSessionForkInput,
       ) {
+        if (fixture !== undefined) {
+          return yield* queryRunnerError(
+            new Error("History unavailable in the captain launch fixture."),
+            "forkSession",
+          );
+        }
         const protocolLogger = makeClaudeAgentSdkProtocolLogger({
           nativeEventLogger,
           threadId: input.threadId,
@@ -2354,6 +2433,12 @@ export const layerQueryRunner: Layer.Layer<
       }),
       subagentLaunchToolUseId: Effect.fn("ClaudeAgentSdkQueryRunner.subagentLaunchToolUseId")(
         function* (input: ClaudeAgentSdkSubagentLookupInput) {
+          if (fixture !== undefined) {
+            return yield* queryRunnerError(
+              new Error("History unavailable in the captain launch fixture."),
+              "getSubagentMessages",
+            );
+          }
           const protocolLogger = makeClaudeAgentSdkProtocolLogger({
             nativeEventLogger,
             threadId: input.threadId,
@@ -2390,6 +2475,12 @@ export const layerQueryRunner: Layer.Layer<
       subagentModel: Effect.fn("ClaudeAgentSdkQueryRunner.subagentModel")(function* (
         input: ClaudeAgentSdkSubagentLookupInput,
       ) {
+        if (fixture !== undefined) {
+          return yield* queryRunnerError(
+            new Error("History unavailable in the captain launch fixture."),
+            "getSubagentMessages",
+          );
+        }
         const messages = yield* Effect.tryPromise({
           try: () =>
             getSubagentMessages(

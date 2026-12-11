@@ -13,6 +13,7 @@ import {
   EVENT_LOG_PRUNE_MARK,
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
+import { CAPTAIN_SWITCH_COMMAND_PREFIX } from "./CaptainProviderSwitch.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
@@ -159,6 +160,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             event.sequence,
             CASE
               WHEN event.application_event_version = 1 THEN 0
+              -- A captain's generation is recoverable from the command's exact events.
+              WHEN event.event_type IN ('thread.provider-switched', 'provider-session.detached')
+                AND event.command_id GLOB ${CAPTAIN_SWITCH_COMMAND_PREFIX + "*"} THEN 0
               -- The legacy importer treats a thread without thread.created as not yet imported.
               WHEN event.event_type = 'thread.created' THEN 0
               -- Codex usage history reads the selection a run attempt started with.

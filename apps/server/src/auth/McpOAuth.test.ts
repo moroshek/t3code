@@ -2,6 +2,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthMcpClientAccess,
+  CaptainOwnerPath,
+  EnvironmentId,
+  ThreadId,
   AuthStandardClientScopes,
   type AuthCreatePairingCredentialInput,
   type EnvironmentCloudLinkStateResult,
@@ -36,6 +39,10 @@ import * as McpOAuthHttp from "./mcpOAuthHttp.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import {
+  type CaptainOwnerGrant,
+  makeCaptainOwnerChannel,
+} from "../orchestration-v2/CaptainOwnerGrant.ts";
 
 class AuthTestApi extends HttpApi.make("environment")
   .add(EnvironmentHttpApi.groups.auth)
@@ -970,3 +977,96 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.live(
+  "checks a captain owner grant against the verified live DPoP principal and exact root",
+  () =>
+    withRoutes((_handler, auth) =>
+      Effect.gen(function* () {
+        const key = makeDpopKey();
+        const issued = yield* auth.exchangeBootstrapCredentialForAccessToken(
+          (yield* auth.issuePairingCredential({ scopes: [...AuthStandardClientScopes] }))
+            .credential,
+          undefined,
+          { deviceType: "desktop" },
+          { proofKeyThumbprint: key.thumbprint },
+        );
+        const iat = Math.floor((yield* Clock.currentTimeMillis) / 1_000);
+        function ownerRequest() {
+          return at(CaptainOwnerPath, {
+            headers: {
+              authorization: `DPoP ${issued.access_token}`,
+              dpop: key.sign({
+                method: "GET",
+                url: `${ORIGIN}${CaptainOwnerPath}`,
+                token: issued.access_token,
+                iat,
+              }),
+              "x-owner-subject": "fixture-claimed-owner",
+            },
+          });
+        }
+        const verified = yield* auth.authenticateHttpRequest(
+          HttpServerRequest.fromWeb(ownerRequest()),
+        );
+        const root = {
+          seat: "fixture-seat",
+          enrollment: "fixture-enrollment",
+          environment: EnvironmentId.make("fixture-environment"),
+          thread: ThreadId.make("fixture-root"),
+          parent: null,
+        };
+        let grant: CaptainOwnerGrant | null = null;
+        const makeChannel = (thread = root.thread) =>
+          makeCaptainOwnerChannel({
+            auth,
+            ownerId: "fixture-owner",
+            origin: { ...root, thread },
+            browserOrigin: ORIGIN,
+            journal: { read: () => null, reserve: () => false, clear: () => undefined },
+            readGrant: async () => grant,
+          });
+        const channel = makeChannel();
+        const check = (request = ownerRequest()) =>
+          Effect.promise(() => channel.authenticate(request));
+        expect(yield* check()).toBeNull();
+
+        const provisioned = {
+          ownerId: "fixture-owner",
+          grantId: "fixture-grant",
+          subject: verified.subject,
+          sessionId: verified.sessionId,
+          origin: root,
+          revokedAt: null,
+          expiresAt: verified.expiresAt!.epochMilliseconds,
+        } satisfies CaptainOwnerGrant;
+        for (const change of [
+          { subject: "fixture-claimed-owner" },
+          { sessionId: "other-session" },
+          { revokedAt: iat * 1000 },
+          { expiresAt: iat * 1000 - 1 },
+          { origin: { ...root, enrollment: "other-enrollment" } },
+          { origin: { ...root, environment: EnvironmentId.make("other-environment") } },
+          { origin: { ...root, thread: ThreadId.make("other-root") } },
+        ]) {
+          grant = { ...provisioned, ...change };
+          expect(yield* check()).toBeNull();
+        }
+        grant = provisioned;
+        const other = makeChannel(ThreadId.make("other-root"));
+        expect(yield* Effect.promise(() => other.authenticate(ownerRequest()))).toBeNull();
+
+        const request = ownerRequest();
+        expect(yield* check(request)).toMatchObject({
+          sessionId: verified.sessionId,
+          origin: root,
+        });
+        expect(yield* check(request)).toMatchObject({ sessionId: verified.sessionId });
+        grant = { ...provisioned, revokedAt: iat * 1000 };
+        expect(yield* check(request)).toBeNull();
+        grant = provisioned;
+        yield* auth.revokeSession(verified.sessionId);
+        expect(yield* check(request)).toBeNull();
+      }),
+    ),
+);

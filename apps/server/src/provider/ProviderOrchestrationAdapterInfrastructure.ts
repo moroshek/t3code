@@ -1,3 +1,8 @@
+import {
+  type CaptainFixtureLaunch,
+  CaptainFixtureLaunchConfig,
+  validateCaptainFixtureLaunch,
+} from "./CaptainFixtureLaunch.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -74,3 +79,16 @@ export const layer = Layer.mergeAll(
   layerIdAllocator,
   ProviderContinuationRequests.layer,
 );
+
+// This deliberately supplies no registry/hydration, provider probes, HTTP/MCP server tools,
+// or local/linked delegation. The stock server has no activation path for this fixture layer.
+export const layerCaptainFixture = (input: CaptainFixtureLaunch) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const fixture = validateCaptainFixtureLaunch(input, yield* HostProcess.Platform);
+      return Layer.merge(
+        ClaudeAdapterV2.layerQueryRunner,
+        CodexAdapterV2.layerAppServerClientFactory,
+      ).pipe(Layer.fresh, Layer.provide(Layer.succeed(CaptainFixtureLaunchConfig, fixture)));
+    }),
+  );

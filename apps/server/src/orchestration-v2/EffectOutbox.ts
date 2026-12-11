@@ -33,6 +33,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
 
+import { CAPTAIN_SWITCH_COMMAND_PREFIX } from "./CaptainProviderSwitch.ts";
+
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-runtime.continue"),
@@ -772,6 +774,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             FROM orchestration_v2_effect_outbox
             WHERE status IN ('succeeded', 'cancelled')
               AND completed_at < ${cutoff}
+              -- Captain readback verifies these detach results after a restart.
+              AND NOT (effect_type = 'provider-session.detach'
+                AND command_id GLOB ${CAPTAIN_SWITCH_COMMAND_PREFIX + "*"})
               AND NOT (
                 effect_type = 'provider-runtime.continue'
                 AND EXISTS (
