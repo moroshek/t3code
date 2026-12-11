@@ -12237,11 +12237,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     }, Effect.mapError(shellSnapshotReadError));
 
     const getThreadShell: ProjectionStoreV2Shape["getThreadShell"] = (threadId) =>
-      sql.withTransaction(selectShellThreadRows(threadId).pipe(Effect.flatMap(readShellRows))).pipe(
-        Effect.flatMap(decodeShells),
-        Effect.map((shells) => shells[0] ?? null),
-        Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
-      );
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* readShellRows(yield* selectShellThreadRows(threadId));
+            if (rows === null) return { rows, count: undefined };
+            const counts = yield* sql<{ count: number }>`
+              SELECT COUNT(*) AS count FROM orchestration_v2_projection_runtime_requests
+              WHERE thread_id = ${threadId} AND status = 'pending'
+            `;
+            return { rows, count: counts[0]?.count ?? 0 };
+          }),
+        )
+        .pipe(
+          Effect.flatMap(({ rows, count }) =>
+            decodeShells(rows).pipe(
+              Effect.map(([shell]) => {
+                if (shell === undefined) return null;
+                if (count === undefined) return shell;
+                return {
+                  ...shell,
+                  // The selected request can also be a blocking secret or link card.
+                  pendingRuntimeRequestCount: Math.max(count, shell.pendingRuntimeRequest === null ? 0 : 1),
+                };
+              }),
+            ),
+          ),
+          Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
+        );
 
     const readOnReader =
       <Args extends ReadonlyArray<unknown>, A, E, R>(

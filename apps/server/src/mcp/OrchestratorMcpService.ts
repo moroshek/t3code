@@ -1224,8 +1224,6 @@ function threadDetail(
       (request) => request.status === "pending",
     ).length,
     ...(pendingQuestionRequestIds.length === 0 ? {} : { pendingQuestionRequestIds }),
-    lastErrorClass: shell.lastErrorClass ?? null,
-    usageLimitResetAt: shell.usageLimitResetAt ?? null,
     archived: projection.thread.archivedAt !== null,
     ...threadSettlement(projection.thread),
     ...threadSnooze(shell, nowMs),
@@ -3948,6 +3946,42 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadListResult;
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
+      if (input.statusOnly === true) {
+        yield* loadCaller(scope, []);
+        const shell = yield* threadManagement
+          .getThreadShell(input.threadId)
+          .pipe(Effect.mapError(threadManagementFailure));
+        if (shell === null || shell.deletedAt !== null) {
+          return yield* threadNotFound(
+            threadManagement,
+            scope,
+            input.threadId,
+            `Thread ${input.threadId} is no longer available.`,
+          );
+        }
+        const runCount = yield* threadManagement
+          .getRunCount(input.threadId)
+          .pipe(Effect.mapError(threadManagementFailure));
+        return {
+          thread: {
+            ...listItemFromShell(scope, shell, yield* Clock.currentTimeMillis),
+            activeRunId: shell.activeRunId,
+            titleRegeneration: null,
+            branch: shell.branch,
+            worktreePath: shell.worktreePath,
+            runCount,
+            pendingRequestCount:
+              shell.pendingRuntimeRequestCount ?? (shell.pendingRuntimeRequest === null ? 0 : 1),
+            lastErrorClass: shell.lastErrorClass ?? null,
+            usageLimitResetAt: shell.usageLimitResetAt ?? null,
+            archived: shell.archivedAt !== null,
+          },
+          recentRuns: [],
+          items: [],
+          nextPosition: null,
+          hasMore: false,
+        } satisfies OrchestratorMcpThreadReadResult;
+      }
       const requestedRunLimit =
         input.runLimit ??
         (input.itemId !== undefined || input.afterPosition !== undefined
