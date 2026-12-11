@@ -10155,10 +10155,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             if (state === undefined) {
               return null;
             }
-            return shellFromState({
-              state,
-              visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
-            });
+            const pendingCounts = yield* sql<{ count: number }>`
+              SELECT COUNT(*) AS count FROM orchestration_v2_projection_runtime_requests
+              WHERE thread_id = ${threadId} AND status = 'pending'
+            `;
+            return {
+              ...shellFromState({
+                state,
+                visibleItemCount: visibleItemCountForShell({ threadId, statesByThreadId }),
+              }),
+              // The selected request can also be a blocking secret or link card.
+              pendingRuntimeRequestCount: Math.max(
+                pendingCounts[0]?.count ?? 0,
+                state.pendingRuntimeRequest === null ? 0 : 1,
+              ),
+            };
           }),
         )
         .pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));

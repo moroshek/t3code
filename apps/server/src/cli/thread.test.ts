@@ -794,9 +794,7 @@ it.effect("show --status-only reads a failed thread without fetching its history
       "--base-dir",
       baseDir,
     ]);
-    assert.deepStrictEqual(call.mock.calls, [
-      ["t3_thread_read", { threadId, beforePosition: 0, limit: 1, runLimit: 1 }],
-    ]);
+    assert.deepStrictEqual(call.mock.calls, [["t3_thread_read", { threadId, statusOnly: true }]]);
     assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
       thread,
       messages: [],
