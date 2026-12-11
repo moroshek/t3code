@@ -1309,6 +1309,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   ),
   /** MCP app notes already in the Claude session's history: note key to a digest of its text. */
   claudeDeliveredAppContext: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  /** Identifies the role used to create this native Codex history. */
+  codexRoleDigest: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -3474,7 +3476,11 @@ export const OrchestrationV2Command = Schema.Union([
           nativeId: TrimmedNonEmptyString,
           strength: Schema.Literal("strong"),
         }),
-        metadata: Schema.optional(OrchestrationV2ProviderThreadNativeMetadata),
+        metadata: Schema.optional(
+          OrchestrationV2ProviderThreadNativeMetadata.mapFields(
+            ({ codexRoleDigest: _codexRoleDigest, ...fields }) => fields,
+          ),
+        ),
       }),
     ),
     /**

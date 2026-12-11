@@ -51,6 +51,7 @@ import {
   CodexProviderCapabilitiesV2,
   canReuseCodexContextUsage,
 } from "../Adapters/CodexAdapterV2.ts";
+import { CodexThreadRoleError } from "../../provider/CodexThreadRoles.ts";
 import { AcpProviderCapabilitiesV2 } from "@t3tools/provider-acp/server/adapter";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
@@ -321,13 +322,19 @@ function makeTestAdapter(input: {
                   runId: turnInput.runId,
                   cause:
                     input.lostNativeSessionCause ??
-                    EffectAcpErrors.AcpRequestError.fromProtocolError(
-                      {
-                        code: -32603,
-                        message: `Session not found: ${turnInput.providerThread.nativeThreadRef?.nativeId}`,
-                      },
-                      { method: "session/load" },
-                    ),
+                    (input.driver === CODEX_DRIVER
+                      ? new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver: input.driver,
+                          reason: "native_thread_refresh_required",
+                          detail: "the Codex thread role changed",
+                        })
+                      : EffectAcpErrors.AcpRequestError.fromProtocolError(
+                          {
+                            code: -32603,
+                            message: `Session not found: ${turnInput.providerThread.nativeThreadRef?.nativeId}`,
+                          },
+                          { method: "session/load" },
+                        )),
                 });
               if (
                 input.refuseStarts !== undefined &&
@@ -2282,9 +2289,20 @@ describe("orchestration v2 provider switching", () => {
   );
 
   // regression: #44152 agy lost the trajectory while T3 still held the thread as loaded.
-  it.live(
-    "recovers in a fresh native session when the turn start finds the native session gone",
-    () =>
+  it.live.each([
+    {
+      driver: GROK_DRIVER,
+      capabilities: AcpProviderCapabilitiesV2,
+      selection: GROK_MODEL_SELECTION,
+    },
+    {
+      driver: CODEX_DRIVER,
+      capabilities: CodexProviderCapabilitiesV2,
+      selection: CODEX_MODEL_SELECTION,
+    },
+  ])(
+    "recovers in a fresh native session on $driver when the turn start needs a replacement",
+    ({ driver, capabilities, selection }) =>
       Effect.gen(function* () {
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const loseNativeSessionOnce = yield* Ref.make(false);
@@ -2292,10 +2310,10 @@ describe("orchestration v2 provider switching", () => {
           "lost-native-session-on-start",
           [
             makeTestAdapter({
-              instanceId: GROK_MODEL_SELECTION.instanceId,
-              driver: GROK_DRIVER,
-              capabilities: AcpProviderCapabilitiesV2,
-              modelSelection: GROK_MODEL_SELECTION,
+              instanceId: selection.instanceId,
+              driver,
+              capabilities,
+              modelSelection: selection,
               responseByRunOrdinal: {},
               capturedTurns,
               loseNativeSessionOnce,
@@ -2304,10 +2322,10 @@ describe("orchestration v2 provider switching", () => {
           ],
           ({ orchestrator, dispatchRequest, awaitSettled }) =>
             Effect.gen(function* () {
-              yield* dispatchRequest(1, GROK_MODEL_SELECTION);
+              yield* dispatchRequest(1, selection);
               yield* awaitSettled(1);
               yield* Ref.set(loseNativeSessionOnce, true);
-              yield* dispatchRequest(2, GROK_MODEL_SELECTION);
+              yield* dispatchRequest(2, selection);
               yield* awaitSettled(2);
 
               const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -2990,6 +3008,12 @@ describe("orchestration v2 provider switching", () => {
   it.live.each([
     ["background work", new ClaudeBackgroundWorkBlocksQueryReplacementError()],
     ["an unreadable append file", new ClaudeAppendSystemPromptFileError({ path: "missing.md" })],
+    [
+      "an unreadable Codex role",
+      new CodexThreadRoleError({
+        message: "The configured Codex thread role file is unreadable or empty.",
+      }),
+    ],
     [
       "an MCP registration timeout",
       new ClaudeAgentSdkQueryRunnerError({
