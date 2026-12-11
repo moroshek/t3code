@@ -1935,7 +1935,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
-export const layerCaptainTools = (stage: CaptainStage1) =>
+const layerCaptainTools = (stage: CaptainStage1) =>
   toolkitRegistration(CaptainAcquisitionToolkit, layerCaptainAcquisitionHandlers(stage.mcp), () => {
     const fiber = Fiber.getCurrent();
     const scope =
@@ -1948,17 +1948,9 @@ export const layerCaptainTools = (stage: CaptainStage1) =>
     );
   });
 
-export const layerWithCaptain = (stage?: CaptainStage1) =>
-  layerMcpTransport(
-    Layer.mergeAll(
-      layerTools,
-      layerToolSearch,
-      layerMilestoneEvents,
-      stage === undefined ? Layer.empty : layerCaptainTools(stage),
-    ),
-  );
-
-export const layer = layerWithCaptain();
+export const layer = layerMcpTransport(
+  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents),
+);
 
 // This socket serves only Stage 1 acquisition. Even valid sibling tokens are refused before MCP initialization.
 export const layerCaptainOnly = (stage: CaptainStage1) =>
