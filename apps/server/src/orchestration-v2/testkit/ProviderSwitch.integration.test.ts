@@ -1,10 +1,8 @@
 import * as Context from "effect/Context";
 import { layerCaptainListener } from "../../CaptainServer.ts";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The external custody supervisor coordinates through native file markers.
-import * as NodeFSP from "node:fs/promises";
 import { vi } from "vite-plus/test";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
-import { assert, describe, expect, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   type ChatAttachment,
@@ -36,6 +34,8 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -665,6 +665,7 @@ describe("orchestration v2 provider switching", () => {
           thread: ThreadId.make(root),
           parent,
         };
+        const fs = yield* FileSystem.FileSystem;
         const custody = data.custody;
         if (custody) {
           assert.deepEqual(
@@ -673,9 +674,7 @@ describe("orchestration v2 provider switching", () => {
           );
         }
         const fixtureSecret = (name: string, fallback: string) =>
-          custody
-            ? Effect.promise(() => NodeFSP.readFile(custody.home + "/" + name, "utf8"))
-            : Effect.succeed(fallback);
+          custody ? fs.readFileString(custody.home + "/" + name) : Effect.succeed(fallback);
         const credential = Redacted.make(
           yield* fixtureSecret("controller-credential", "synthetic-joint-controller-credential"),
         );
@@ -712,26 +711,26 @@ describe("orchestration v2 provider switching", () => {
         const verifyCustody = () =>
           Effect.gen(function* () {
             if (!custody) return;
-            yield* Effect.promise(async () => {
-              await NodeFSP.writeFile(custody.home + "/ready.tmp", String(process.pid));
-              await NodeFSP.rename(custody.home + "/ready.tmp", custody.home + "/ready");
-            });
-            yield* Effect.promise(() =>
-              expect
-                .poll(
-                  async () => {
-                    try {
-                      await NodeFSP.readFile(custody.home + "/continue");
-                      return true;
-                    } catch (error) {
-                      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-                      return false;
-                    }
-                  },
-                  { interval: 50, timeout: 45_000 },
-                )
-                .toBe(true),
-            );
+            const ready = custody.home + "/ready";
+            const resume = custody.home + "/continue";
+            yield* fs.writeFileString(ready + ".tmp", String(process.pid));
+            yield* fs.rename(ready + ".tmp", ready);
+            if (!(yield* fs.exists(resume))) {
+              yield* fs.watch(custody.home).pipe(
+                Stream.filterEffect(() => fs.exists(resume)),
+                Stream.runHead,
+                Effect.timeout("45 seconds"),
+                Effect.catchTag("TimeoutError", (error) =>
+                  fs
+                    .exists(resume)
+                    .pipe(
+                      Effect.flatMap((exists) =>
+                        exists ? Effect.succeedNone : Effect.fail(error),
+                      ),
+                    ),
+                ),
+              );
+            }
           });
         const claim = (taskId: string) => ({ verb: "claim", taskId }) as const;
         const claudeReady = yield* Deferred.make<void>();
@@ -1030,9 +1029,9 @@ describe("orchestration v2 provider switching", () => {
           yield* Deferred.await(claudeReady);
           const oldToken = yield* token();
           if (custody) {
-            yield* Effect.promise(() =>
-              NodeFSP.writeFile(custody.home + "/old-session-fixture", oldToken, { mode: 0o600 }),
-            );
+            yield* fs.writeFileString(custody.home + "/old-session-fixture", oldToken, {
+              mode: 0o600,
+            });
           }
           yield* verifyCustody();
           const caller = yield* scope(oldToken);
@@ -1201,9 +1200,7 @@ describe("orchestration v2 provider switching", () => {
           yield* Deferred.await(codexReady);
           const codexMcp = yield* mcp(yield* token());
           if (custody) {
-            const oldToken = yield* Effect.promise(() =>
-              NodeFSP.readFile(custody.home + "/old-session-fixture", "utf8"),
-            );
+            const oldToken = yield* fs.readFileString(custody.home + "/old-session-fixture");
             assert.equal((yield* mcp(oldToken)).status, 401);
           }
           yield* verifyCustody();
@@ -1310,7 +1307,7 @@ describe("orchestration v2 provider switching", () => {
         function routesToGeneration(provider: "claude" | "codex", generation: number) {
           return { provider, instance: routes[provider], generation };
         }
-      }),
+      }).pipe(Effect.provide(NodeFileSystem.layer)),
   );
 
   it.live("reserves retained captain command IDs even without a captain binding", () =>
