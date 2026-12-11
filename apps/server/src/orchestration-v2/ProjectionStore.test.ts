@@ -6713,6 +6713,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           deletedAt: null,
         },
       });
+      const statusTrace = traceSqlStatements();
+      const shell = yield* projectionStore
+        .getThreadShell(forkThreadId)
+        .pipe(Effect.withTracer(statusTrace.tracer));
+      assert.isNotNull(shell);
+      assert.strictEqual(shell?.pendingRuntimeRequestCount, 0);
+      assert.strictEqual(
+        wholeThreadReads(statusTrace.statements),
+        0,
+        "cold fork status should not load inherited turn items",
+      );
       const forkPage = () =>
         projectionStore.getTimelinePage(forkThreadId, { view: "activity", limit: 1 });
       const forkTotal = (yield* forkPage()).totalItems;

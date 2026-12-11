@@ -1145,7 +1145,7 @@ const threadShowCommand = Command.make("show", {
             ? yield* tools
                 .call(
                   "t3_thread_read",
-                  { threadId, beforePosition: 0, limit: 1, runLimit: 1 },
+                  { threadId, statusOnly: true },
                   OrchestratorMcpThreadReadResult,
                 )
                 .pipe(Effect.map(({ thread }) => ({ thread, messages: [] })))
