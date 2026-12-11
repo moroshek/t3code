@@ -16798,11 +16798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     // Refuse regular commands even on receipt replay. Only the server-local dispatcher can
     // reach this function with controllerSwitch set, and it holds this same thread lock.
-    if (
-      captain !== undefined &&
-      !controllerSwitch &&
-      command.commandId.startsWith(CAPTAIN_SWITCH_COMMAND_PREFIX)
-    ) {
+    if (!controllerSwitch && command.commandId.startsWith(CAPTAIN_SWITCH_COMMAND_PREFIX)) {
       return yield* new OrchestratorCommandRejectedError({
         commandId: command.commandId,
         commandType: command.type,

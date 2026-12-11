@@ -96,6 +96,7 @@ import {
   type McpThreadInvocationScope,
 } from "../../mcp/McpInvocationContext.ts";
 import {
+  CAPTAIN_SWITCH_COMMAND_PREFIX,
   captainSwitchCommandId,
   CaptainSwitchError,
   type CaptainClaimContext,
@@ -1309,6 +1310,42 @@ describe("orchestration v2 provider switching", () => {
           return { provider, instance: routes[provider], generation };
         }
       }),
+  );
+
+  it.live("reserves retained captain command IDs even without a captain binding", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const commandId = CommandId.make(`${CAPTAIN_SWITCH_COMMAND_PREFIX}fixture-public`);
+      const error = yield* orchestrator
+        .dispatch({
+          type: "thread.create",
+          commandId,
+          threadId,
+          projectId,
+          createdBy: "user",
+          creationSource: "web",
+          title: "Ordinary",
+          modelSelection: CLAUDE_MODEL_SELECTION,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        })
+        .pipe(Effect.flip);
+      assert.equal(error._tag, "OrchestratorCommandRejectedError");
+      if (error._tag === "OrchestratorCommandRejectedError") {
+        assert.include(String(error.cause), "reserved for the captain controller");
+      }
+      const sink = yield* EventSink.EventSinkV2;
+      assert.isEmpty(yield* sink.readByCommandId({ commandId }).pipe(Stream.runCollect));
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "captain-reserved-id" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+        ),
+      ),
+    ),
   );
 
   it.live(
