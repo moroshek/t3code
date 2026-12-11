@@ -78,6 +78,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
   ModelSelection,
+  NodeId,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderFailure,
@@ -135,6 +136,7 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import { readCodexThreadRole, type CodexThreadRole } from "../../provider/CodexThreadRoles.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -1024,6 +1026,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
+    readonly nativeSubagents?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
@@ -1067,7 +1070,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             {
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
-              nativeSubagents: input.subscriptionSharing !== true,
+              nativeSubagents:
+                input.nativeSubagents !== false && input.subscriptionSharing !== true,
             },
           )
         : undefined;
@@ -1175,6 +1179,7 @@ function providerThreadFromCodexThread(input: {
     readonly updatedAt: number;
   };
   readonly forkedFrom?: OrchestrationV2ProviderThread["forkedFrom"];
+  readonly roleDigest?: string;
 }): OrchestrationV2ProviderThread {
   return {
     id: input.idAllocator.derive.providerThread({
@@ -1197,6 +1202,9 @@ function providerThreadFromCodexThread(input: {
     lastRunOrdinal: null,
     handoffIds: [],
     forkedFrom: input.forkedFrom ?? null,
+    ...(input.roleDigest === undefined
+      ? {}
+      : { nativeMetadata: { codexRoleDigest: input.roleDigest } }),
     createdAt: codexTimestamp(input.thread.createdAt),
     updatedAt: codexTimestamp(input.thread.updatedAt),
   };
@@ -1880,9 +1888,11 @@ function codexThreadRuntimeParams(input: {
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly reasoningEffort?: string | undefined;
   readonly backgroundCompaction: boolean;
+  readonly role?: CodexThreadRole | undefined;
 }): {
   readonly cwd?: string;
   readonly model?: string;
+  readonly developerInstructions?: string;
   readonly config: Readonly<Record<string, Schema.Json>>;
 } {
   const { mcpSession } = input;
@@ -1921,12 +1931,21 @@ function codexThreadRuntimeParams(input: {
   return {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
+    ...(input.role === undefined ? {} : { developerInstructions: input.role.instructions }),
     config: {
       ...CODEX_THREAD_CONFIG,
       ...(input.backgroundCompaction ? CODEX_BACKGROUND_COMPACTION_CONFIG : {}),
       ...(input.reasoningEffort === undefined
         ? {}
         : { model_reasoning_effort: input.reasoningEffort }),
+      // Native Codex children can inherit the parent's developer prompt and history.
+      ...(input.role === undefined
+        ? {}
+        : {
+            "agents.enabled": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
+          }),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
@@ -2191,6 +2210,8 @@ function redactCodexProtocolValue(value: unknown): unknown {
   return Object.fromEntries(
     Object.entries(value).map(([key, nested]) => [
       key,
+      key === "developerInstructions" ||
+      key === "developer_instructions" ||
       isSensitiveCodexProtocolKey(key)
         ? "[REDACTED]"
         : isVariableMap(key, nested)
@@ -2406,6 +2427,33 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
+  const path = yield* Path.Path;
+  const readRole = (threadId: ThreadId | null, ownerNodeId: NodeId | null = null) =>
+    ownerNodeId === null
+      ? readCodexThreadRole({
+          fs: fileSystem,
+          digest,
+          path,
+          bindingsFile: serverConfig.codexThreadRolesFile,
+          threadId,
+          instanceId: adapterOptions.instanceId,
+        })
+      : Effect.undefined;
+  const readExistingRole = Effect.fnUntraced(function* (
+    providerThread: OrchestrationV2ProviderThread,
+    threadId = providerThread.appThreadId,
+  ) {
+    const role = yield* readRole(threadId, providerThread.ownerNodeId);
+    if (role?.digest !== providerThread.nativeMetadata?.codexRoleDigest) {
+      // Codex replays the old developer message even on a cold resume with a new override.
+      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+        driver: CODEX_PROVIDER,
+        reason: "native_thread_refresh_required",
+        detail: "the Codex thread role changed and needs a fresh native conversation",
+      });
+    }
+    return role;
+  });
   const continuationRequests = adapterOptions.continuationRequests;
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
@@ -8811,6 +8859,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
             codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>,
           ) {
+            const role = yield* readExistingRole(turnInput.providerThread, turnInput.threadId);
             // A thread can reach its first turn without ensureThread or resumeThread, like a fork.
             if (!appThreadByNativeThread.has(threadId)) {
               appThreadByNativeThread.set(threadId, turnInput.threadId);
@@ -8851,6 +8900,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   mcpSession,
                   mcpServerNames,
                   reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
+                  role,
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
@@ -8866,6 +8916,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
+              nativeSubagents: role === undefined,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
@@ -9171,6 +9222,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             command: OrchestrationV2GoalCommand,
           ) {
             yield* rejectIfRetired;
+            yield* readExistingRole(turnInput.providerThread, turnInput.threadId);
             if (command.type === "set") yield* validateCodexGoalObjective(command.objective);
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             rootProviderThreads.set(threadId, turnInput.providerThread);
@@ -9284,8 +9336,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   Effect.flatMap(readMcpServerNames),
                 ),
                 backgroundCompactionEnabled,
+                readExistingRole(providerThread),
               ]).pipe(
-                Effect.flatMap(([mcpSession, mcpServerNames, backgroundCompaction]) =>
+                Effect.flatMap(([mcpSession, mcpServerNames, backgroundCompaction, role]) =>
                   resumeNativeThread(threadId, mcpServerNames, {
                     excludeTurns: true,
                     ...codexThreadRuntimeParams({
@@ -9293,6 +9346,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       threadId: providerThread.appThreadId,
                       mcpSession,
                       mcpServerNames,
+                      role,
                     }),
                   }),
                 ),
@@ -9468,9 +9522,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   readMcpServerNames(threadInput.runtimePolicy.cwd),
                   adapterOptions.models ?? Effect.succeed([]),
                   backgroundCompactionEnabled,
+                  readRole(threadInput.threadId, threadInput.existingProviderThread?.ownerNodeId),
                 ]),
               ),
-              Effect.flatMap(([mcpSession, mcpServerNames, models, backgroundCompaction]) =>
+              Effect.flatMap(([mcpSession, mcpServerNames, models, backgroundCompaction, role]) =>
                 client
                   .request("thread/start", {
                     ...codexThreadRuntimeParams({
@@ -9481,6 +9536,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       modelSelection: threadInput.modelSelection,
                       runtimePolicy: threadInput.runtimePolicy,
                       reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                      role,
                     }),
                     threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
                       ? "subagent"
@@ -9492,15 +9548,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         recordLoad(response.thread.id, mcpServerNames, backgroundCompaction);
                       }),
                     ),
+                    Effect.map((response) => ({ response, role })),
                   ),
               ),
-              Effect.tap((response) => {
+              Effect.tap(({ response }) => {
                 appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
                 return reportStartupPhase().pipe(
                   Effect.andThen(reportMcpStartup(response.thread.id)),
                 );
               }),
-              Effect.map((response): OrchestrationV2ProviderThread =>
+              Effect.map(({ response, role }): OrchestrationV2ProviderThread =>
                 providerThreadFromCodexThread({
                   appThreadId: threadInput.threadId,
                   idAllocator,
@@ -9508,6 +9565,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   providerSessionId: input.providerSessionId,
                   providerInstanceId: adapterOptions.instanceId,
                   thread: response.thread,
+                  ...(role === undefined ? {} : { roleDigest: role.digest }),
                 }),
               ),
               withAppServerDeadline("thread/start"),
@@ -9525,6 +9583,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* rejectIfRetired;
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
+              const role = yield* readExistingRole(threadInput.providerThread, appThreadId);
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
               const asyncCompaction = yield* backgroundCompactionEnabled;
@@ -9535,6 +9594,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
                   mcpServerNames,
+                  role,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : {
@@ -9627,6 +9687,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           compactThread: Effect.fn("CodexAdapterV2.compactThread")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              yield* readExistingRole(turnInput.providerThread, turnInput.threadId);
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, { turnInput }),
               );
@@ -10766,6 +10827,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
               // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
+                const role = yield* readExistingRole(threadInput.providerThread);
                 const mcpServerNames = yield* readMcpServerNames(cwd);
                 const asyncCompaction = yield* backgroundCompactionEnabled;
                 yield* resumeNativeThread(threadId, mcpServerNames, {
@@ -10775,6 +10837,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadId: threadInput.providerThread.appThreadId,
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     mcpServerNames,
+                    role,
                   }),
                 });
               }
@@ -10817,6 +10880,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
           forkThread: Effect.fn("CodexAdapterV2.forkThread")(
             function* (threadInput) {
+              const targetRole = yield* readRole(
+                threadInput.targetThreadId,
+                threadInput.ownerNodeId,
+              );
+              if (
+                targetRole !== undefined ||
+                threadInput.sourceProviderThread.nativeMetadata?.codexRoleDigest !== undefined
+              ) {
+                // Let orchestration carry visible history into a fresh thread under the target role.
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: CODEX_PROVIDER,
+                  reason: "native_thread_refresh_required",
+                  detail: "a Codex thread role requires portable fork history",
+                });
+              }
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);

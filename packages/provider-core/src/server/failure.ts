@@ -102,6 +102,7 @@ const CODEX_PERMISSION_PROFILE_REJECTION =
 const PROVIDER_FAILURE_REASONS: Record<ProviderAdapterFailureReason, string> = {
   previous_turn_active: "the previous turn is still running",
   attachment_unreadable: "an attachment could not be read",
+  native_thread_refresh_required: "the native conversation needs to be replaced",
 };
 
 /**
@@ -150,6 +151,7 @@ function curatedCauseMessages(cause: unknown): {
         case "ClaudeConversationNotFoundError":
         case "CursorModelUnavailableError":
         case "CodexGoalObjectiveTooLongError":
+        case "CodexThreadRoleError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
         case "ProviderSetupError":

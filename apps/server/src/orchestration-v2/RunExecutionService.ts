@@ -2366,9 +2366,25 @@ export const layer: Layer.Layer<
           input.message.attachments.length === 0 &&
           input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
+        const recover = (recoveryInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+          Effect.catch((error: ProviderAdapter.ProviderAdapterV2Error) =>
+            input.recoverLostNativeSession === undefined
+              ? Effect.fail(error)
+              : input
+                  .recoverLostNativeSession(recoveryInput, error)
+                  .pipe(
+                    Effect.flatMap((recovered) =>
+                      recovered === undefined
+                        ? Effect.fail(error)
+                        : Ref.set(latestProviderThread, recovered),
+                    ),
+                  ),
+          );
         const startTurn =
           input.resume === true
-            ? (input.session.resumeTurn?.({ ...resumeInput, messageId: input.message.messageId }) ??
+            ? (input.session
+                .resumeTurn?.({ ...resumeInput, messageId: input.message.messageId })
+                .pipe(recover({ ...turnInput, resume: true })) ??
               Effect.fail(
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: input.session.driver,
@@ -2395,23 +2411,7 @@ export const layer: Layer.Layer<
                     }),
                   }),
                 ))
-              : input.session
-                  .startTurn(turnInput)
-                  .pipe(
-                    Effect.catch((error) =>
-                      input.recoverLostNativeSession === undefined
-                        ? Effect.fail(error)
-                        : input
-                            .recoverLostNativeSession(turnInput, error)
-                            .pipe(
-                              Effect.flatMap((recovered) =>
-                                recovered === undefined
-                                  ? Effect.fail(error)
-                                  : Ref.set(latestProviderThread, recovered),
-                              ),
-                            ),
-                    ),
-                  );
+              : input.session.startTurn(turnInput).pipe(recover(turnInput));
         yield* Effect.andThen(shouldStart, startTurn).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
