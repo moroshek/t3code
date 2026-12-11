@@ -6715,7 +6715,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       });
       const statusTrace = traceSqlStatements();
       const shell = yield* projectionStore
-        .getThreadShell(forkThreadId)
+        .getThreadShell(forkThreadId, { includePendingRequestCount: true })
         .pipe(Effect.withTracer(statusTrace.tracer));
       assert.isNotNull(shell);
       assert.strictEqual(shell?.pendingRuntimeRequestCount, 0);
