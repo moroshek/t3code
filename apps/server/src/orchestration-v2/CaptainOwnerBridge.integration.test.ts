@@ -6,7 +6,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
-import * as NodeTest from "node:test";
+import { onTestFinished, test } from "vite-plus/test";
 import {
   CaptainOwnerIntentHeader,
   CaptainOwnerPath,
@@ -74,7 +74,7 @@ function sqliteJournal(path: string) {
 
 const decodeReadback = Schema.decodeUnknownSync(CaptainOwnerReadback);
 
-async function fixture(t: NodeTest.TestContext) {
+async function fixture() {
   const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "captain-owner-fixture-"));
   const socketPath = NodePath.join(dir, "cp.sock");
   const dbPath = NodePath.join(dir, "intent.sqlite");
@@ -144,7 +144,7 @@ async function fixture(t: NodeTest.TestContext) {
     server.once("error", reject);
     server.listen(socketPath, resolve);
   });
-  t.after(async () => {
+  onTestFinished(async () => {
     store.close();
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -278,158 +278,149 @@ function submit(
   });
 }
 
-NodeTest.test(
-  "dormant without owner channel and validates the exact owner, request, target and offer",
-  async (t) => {
-    const f = await fixture(t);
-    NodeAssert.equal(makeCaptainOwnerBridge(f.stage.ownerController), undefined);
-    for (const identity of ["provider", "peer", "full-access-mcp", "app-thread-id", "model"]) {
-      NodeAssert.equal((await f.request(CaptainOwnerPath, {}, identity)).status, 403);
-    }
-    await NodeAssert.rejects(
-      Effect.runPromise(f.captain.readThread(Redacted.make("synthetic-owner"))),
-    );
-    for (const changed of [
-      { ownerId: "other-owner" },
-      { expiresAt: Date.now() - 1 },
-      { origin: { ...origin, enrollment: "wrong-enrollment" } },
-      { origin: { ...origin, seat: "wrong-seat" } },
-      { origin: { ...origin, environment: EnvironmentId.make("wrong-environment") } },
-      { origin: { ...origin, thread: ThreadId.make("wrong-thread") } },
-      { origin: { ...origin, parent: "fixture-root" } } as unknown as Partial<CaptainOwnerSession>,
-    ]) {
-      f.setSession({ ...owner, ...changed });
-      NodeAssert.equal((await f.request()).status, 403);
-    }
-    f.setSession(owner);
-    NodeAssert.equal((await f.request(CaptainOwnerPath + "?thread=other")).status, 404);
-    NodeAssert.equal((await f.request(CaptainOwnerPath + "/resume")).status, 404);
-    NodeAssert.equal((await f.request(CaptainOwnerPath, { method: "PUT" })).status, 405);
-    const first = await f.request();
-    NodeAssert.equal(first.headers.get("cache-control"), "no-store");
-    NodeAssert.deepEqual(await first.json(), {
-      scope,
-      status: "active",
-      route: { instanceId: claude, generation: 4, model: "actual-claude-model" },
-      eligibleInstances: [{ instanceId: codex, label: "Codex" }],
-      priorIntentSettled: true,
-    });
-    const latest = (await f.request()).headers.get(CaptainOwnerIntentHeader);
-    NodeAssert.ok(latest);
-    NodeAssert.equal((await submit(f, first.headers.get(CaptainOwnerIntentHeader))).status, 409);
-    NodeAssert.equal((await submit(f, null)).status, 409);
-    NodeAssert.equal((await submit(f, latest, { targetInstanceId: "elsewhere" })).status, 409);
-    NodeAssert.equal((await submit(f, latest, { targetInstanceId: claude })).status, 409);
-    NodeAssert.equal(
-      (await submit(f, latest, { targetInstanceId: codex, generation: 4 })).status,
-      400,
-    );
-    NodeAssert.equal((await submit(f, latest, { targetInstanceId: "x".repeat(1024) })).status, 400);
-    NodeAssert.equal(
-      (await submit(f, latest, undefined, { "content-type": "text/plain" })).status,
-      415,
-    );
-    NodeAssert.equal(
-      (await submit(f, latest, undefined, { origin: "https://elsewhere.invalid" })).status,
-      403,
-    );
-    f.setSession({ ...owner, sessionId: "different-session" });
-    NodeAssert.equal((await submit(f, latest)).status, 409);
-    f.setSession({ ...owner, grantId: "replacement-grant" });
-    NodeAssert.equal((await submit(f, latest)).status, 409);
-    f.setSession(null);
-    NodeAssert.equal((await submit(f, latest)).status, 403);
-    f.setSession(owner);
-    NodeAssert.deepEqual(f.counts(), { began: 0, dispatched: 0, finished: 0 });
+test("dormant without owner channel and validates the exact owner, request, target and offer", async () => {
+  const f = await fixture();
+  NodeAssert.equal(makeCaptainOwnerBridge(f.stage.ownerController), undefined);
+  for (const identity of ["provider", "peer", "full-access-mcp", "app-thread-id", "model"]) {
+    NodeAssert.equal((await f.request(CaptainOwnerPath, {}, identity)).status, 403);
+  }
+  await NodeAssert.rejects(
+    Effect.runPromise(f.captain.readThread(Redacted.make("synthetic-owner"))),
+  );
+  for (const changed of [
+    { ownerId: "other-owner" },
+    { expiresAt: Date.now() - 1 },
+    { origin: { ...origin, enrollment: "wrong-enrollment" } },
+    { origin: { ...origin, seat: "wrong-seat" } },
+    { origin: { ...origin, environment: EnvironmentId.make("wrong-environment") } },
+    { origin: { ...origin, thread: ThreadId.make("wrong-thread") } },
+    { origin: { ...origin, parent: "fixture-root" } } as unknown as Partial<CaptainOwnerSession>,
+  ]) {
+    f.setSession({ ...owner, ...changed });
+    NodeAssert.equal((await f.request()).status, 403);
+  }
+  f.setSession(owner);
+  NodeAssert.equal((await f.request(CaptainOwnerPath + "?thread=other")).status, 404);
+  NodeAssert.equal((await f.request(CaptainOwnerPath + "/resume")).status, 404);
+  NodeAssert.equal((await f.request(CaptainOwnerPath, { method: "PUT" })).status, 405);
+  const first = await f.request();
+  NodeAssert.equal(first.headers.get("cache-control"), "no-store");
+  NodeAssert.deepEqual(await first.json(), {
+    scope,
+    status: "active",
+    route: { instanceId: claude, generation: 4, model: "actual-claude-model" },
+    eligibleInstances: [{ instanceId: codex, label: "Codex" }],
+    priorIntentSettled: true,
+  });
+  const latest = (await f.request()).headers.get(CaptainOwnerIntentHeader);
+  NodeAssert.ok(latest);
+  NodeAssert.equal((await submit(f, first.headers.get(CaptainOwnerIntentHeader))).status, 409);
+  NodeAssert.equal((await submit(f, null)).status, 409);
+  NodeAssert.equal((await submit(f, latest, { targetInstanceId: "elsewhere" })).status, 409);
+  NodeAssert.equal((await submit(f, latest, { targetInstanceId: claude })).status, 409);
+  NodeAssert.equal(
+    (await submit(f, latest, { targetInstanceId: codex, generation: 4 })).status,
+    400,
+  );
+  NodeAssert.equal((await submit(f, latest, { targetInstanceId: "x".repeat(1024) })).status, 400);
+  NodeAssert.equal(
+    (await submit(f, latest, undefined, { "content-type": "text/plain" })).status,
+    415,
+  );
+  NodeAssert.equal(
+    (await submit(f, latest, undefined, { origin: "https://elsewhere.invalid" })).status,
+    403,
+  );
+  f.setSession({ ...owner, sessionId: "different-session" });
+  NodeAssert.equal((await submit(f, latest)).status, 409);
+  f.setSession({ ...owner, grantId: "replacement-grant" });
+  NodeAssert.equal((await submit(f, latest)).status, 409);
+  f.setSession(null);
+  NodeAssert.equal((await submit(f, latest)).status, 403);
+  f.setSession(owner);
+  NodeAssert.deepEqual(f.counts(), { began: 0, dispatched: 0, finished: 0 });
 
-    const result = await submit(f, latest);
-    NodeAssert.deepEqual(await result.json(), {
-      scope,
-      status: "reserved",
-      reservation: { instanceId: codex, generation: 5 },
-    });
-    NodeAssert.equal((await submit(f, latest)).status, 409);
-    NodeAssert.equal((await f.request()).headers.has(CaptainOwnerIntentHeader), true);
-    NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 1 });
-  },
-);
+  const result = await submit(f, latest);
+  NodeAssert.deepEqual(await result.json(), {
+    scope,
+    status: "reserved",
+    reservation: { instanceId: codex, generation: 5 },
+  });
+  NodeAssert.equal((await submit(f, latest)).status, 409);
+  NodeAssert.equal((await f.request()).headers.has(CaptainOwnerIntentHeader), true);
+  NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 1 });
+});
 
-NodeTest.test(
-  "post-reservation timeout survives bridge restart and only private reconciliation advances it",
-  async (t) => {
-    const f = await fixture(t);
-    const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
-    f.setBegin("timeout-after");
-    const timedOut = await submit(f, offer);
-    NodeAssert.equal(timedOut.status, 503);
-    NodeAssert.deepEqual(await timedOut.json(), {});
-    f.restartBridge();
-    const attempt = f.attempt();
-    NodeAssert.ok(attempt);
-    NodeAssert.equal(await Effect.runPromise(f.stage.adapter.ownerAttemptOutcome(attempt)), 5);
-    NodeAssert.equal(await Effect.runPromise(f.stage.adapter.sealOwnerAttempt(attempt)), 5);
-    NodeAssert.equal((await submit(f, offer)).status, 409);
-    const pending = await f.request();
-    NodeAssert.equal(pending.headers.has(CaptainOwnerIntentHeader), false);
-    NodeAssert.deepEqual(await pending.json(), {
-      scope,
-      status: "pending",
-      reservation: { instanceId: codex, generation: 5 },
-    });
-    NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 0, finished: 0 });
-    await Effect.runPromise(f.stage.adapter.resumePending);
-    const committed = await f.request();
-    NodeAssert.ok(committed.headers.get(CaptainOwnerIntentHeader));
-    const snapshot = decodeReadback(await committed.json());
-    NodeAssert.equal(snapshot.status, "active");
-    NodeAssert.deepEqual(snapshot.route, {
-      instanceId: codex,
-      generation: 5,
-      model: "configured-codex-model",
-    });
-    NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 1 });
-  },
-);
+test("post-reservation timeout survives bridge restart and only private reconciliation advances it", async () => {
+  const f = await fixture();
+  const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
+  f.setBegin("timeout-after");
+  const timedOut = await submit(f, offer);
+  NodeAssert.equal(timedOut.status, 503);
+  NodeAssert.deepEqual(await timedOut.json(), {});
+  f.restartBridge();
+  const attempt = f.attempt();
+  NodeAssert.ok(attempt);
+  NodeAssert.equal(await Effect.runPromise(f.stage.adapter.ownerAttemptOutcome(attempt)), 5);
+  NodeAssert.equal(await Effect.runPromise(f.stage.adapter.sealOwnerAttempt(attempt)), 5);
+  NodeAssert.equal((await submit(f, offer)).status, 409);
+  const pending = await f.request();
+  NodeAssert.equal(pending.headers.has(CaptainOwnerIntentHeader), false);
+  NodeAssert.deepEqual(await pending.json(), {
+    scope,
+    status: "pending",
+    reservation: { instanceId: codex, generation: 5 },
+  });
+  NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 0, finished: 0 });
+  await Effect.runPromise(f.stage.adapter.resumePending);
+  const committed = await f.request();
+  NodeAssert.ok(committed.headers.get(CaptainOwnerIntentHeader));
+  const snapshot = decodeReadback(await committed.json());
+  NodeAssert.equal(snapshot.status, "active");
+  NodeAssert.deepEqual(snapshot.route, {
+    instanceId: codex,
+    generation: 5,
+    model: "configured-codex-model",
+  });
+  NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 1 });
+});
 
-NodeTest.test(
-  "same-generation recovery requires an explicit CP no-reservation seal after restart",
-  async (t) => {
-    const f = await fixture(t);
-    const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
-    f.setBegin("timeout-before");
-    NodeAssert.equal((await submit(f, offer)).status, 503);
-    const attempt = f.attempt();
-    NodeAssert.ok(attempt);
-    NodeAssert.notEqual(attempt.id, offer);
-    NodeAssert.deepEqual(
-      f
-        .delayedBegin()
-        ?.slice(5)
-        .filter((_, i) => i !== 3),
-      [4, "codex", codex, "AVAILABLE", attempt.id],
-    );
-    f.restartBridge();
-    const withheld = await f.request();
-    NodeAssert.equal(withheld.headers.has(CaptainOwnerIntentHeader), false);
-    NodeAssert.deepEqual(await withheld.json(), { scope, status: "unavailable" });
-    NodeAssert.equal((await submit(f, offer)).status, 409);
-    NodeAssert.deepEqual(f.attempt(), attempt);
-    NodeAssert.equal(
-      await Effect.runPromise(f.stage.adapter.sealOwnerAttempt(attempt)),
-      "no-reservation",
-    );
-    const recovered = await f.request();
-    NodeAssert.ok(recovered.headers.get(CaptainOwnerIntentHeader));
-    const active = decodeReadback(await recovered.json());
-    NodeAssert.equal(active.status, "active");
-    NodeAssert.equal(active.route.generation, 4);
-    NodeAssert.equal(f.attempt(), null);
-    NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 0, finished: 0 });
-  },
-);
+test("same-generation recovery requires an explicit CP no-reservation seal after restart", async () => {
+  const f = await fixture();
+  const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
+  f.setBegin("timeout-before");
+  NodeAssert.equal((await submit(f, offer)).status, 503);
+  const attempt = f.attempt();
+  NodeAssert.ok(attempt);
+  NodeAssert.notEqual(attempt.id, offer);
+  NodeAssert.deepEqual(
+    f
+      .delayedBegin()
+      ?.slice(5)
+      .filter((_, i) => i !== 3),
+    [4, "codex", codex, "AVAILABLE", attempt.id],
+  );
+  f.restartBridge();
+  const withheld = await f.request();
+  NodeAssert.equal(withheld.headers.has(CaptainOwnerIntentHeader), false);
+  NodeAssert.deepEqual(await withheld.json(), { scope, status: "unavailable" });
+  NodeAssert.equal((await submit(f, offer)).status, 409);
+  NodeAssert.deepEqual(f.attempt(), attempt);
+  NodeAssert.equal(
+    await Effect.runPromise(f.stage.adapter.sealOwnerAttempt(attempt)),
+    "no-reservation",
+  );
+  const recovered = await f.request();
+  NodeAssert.ok(recovered.headers.get(CaptainOwnerIntentHeader));
+  const active = decodeReadback(await recovered.json());
+  NodeAssert.equal(active.status, "active");
+  NodeAssert.equal(active.route.generation, 4);
+  NodeAssert.equal(f.attempt(), null);
+  NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 0, finished: 0 });
+});
 
-NodeTest.test("a legacy journal entry remains fenced at the same generation", async (t) => {
-  const f = await fixture(t);
+test("a legacy journal entry remains fenced at the same generation", async () => {
+  const f = await fixture();
   NodeAssert.equal(f.reserveLegacyAttempt(), true);
   f.restartBridge();
   const attempt = f.attempt();
@@ -442,74 +433,68 @@ NodeTest.test("a legacy journal entry remains fenced at the same generation", as
   NodeAssert.deepEqual(f.counts(), { began: 0, dispatched: 0, finished: 0 });
 });
 
-NodeTest.test(
-  "revocation during preflight and concurrent replay cannot enter private begin",
-  async (t) => {
-    const f = await fixture(t);
-    const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
-    let entered!: () => void;
-    let release!: () => void;
-    const atQuota = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    f.setQuotaGate(() => {
-      entered();
-      return gate;
-    });
-    const first = submit(f, offer);
-    await atQuota;
-    NodeAssert.equal((await submit(f, offer)).status, 409);
-    NodeAssert.deepEqual(await (await f.request()).json(), { scope, status: "unavailable" });
-    f.setSession(null);
-    release();
-    NodeAssert.equal((await first).status, 403);
-    f.setSession(owner);
-    f.setQuotaGate(undefined);
-    NodeAssert.ok((await f.request()).headers.get(CaptainOwnerIntentHeader));
-    NodeAssert.deepEqual(f.counts(), { began: 0, dispatched: 0, finished: 0 });
-  },
-);
+test("revocation during preflight and concurrent replay cannot enter private begin", async () => {
+  const f = await fixture();
+  const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
+  let entered!: () => void;
+  let release!: () => void;
+  const atQuota = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.setQuotaGate(() => {
+    entered();
+    return gate;
+  });
+  const first = submit(f, offer);
+  await atQuota;
+  NodeAssert.equal((await submit(f, offer)).status, 409);
+  NodeAssert.deepEqual(await (await f.request()).json(), { scope, status: "unavailable" });
+  f.setSession(null);
+  release();
+  NodeAssert.equal((await first).status, 403);
+  f.setSession(owner);
+  f.setQuotaGate(undefined);
+  NodeAssert.ok((await f.request()).headers.get(CaptainOwnerIntentHeader));
+  NodeAssert.deepEqual(f.counts(), { began: 0, dispatched: 0, finished: 0 });
+});
 
-NodeTest.test(
-  "picker readback distinguishes lost refusal and lost success and never resubmits",
-  async (t) => {
-    const f = await fixture(t);
-    const controller = createCaptainOwnerPickerController(scope, async (path, init) => {
-      const reply = await f.request(path, init);
-      if (init.method === "POST") throw new Error("fixture dropped browser reply");
-      return reply;
-    });
-    const picker = createCaptainPickerSession(controller);
-    await picker.refresh();
-    NodeAssert.equal(picker.getSnapshot().status, "ready");
-    f.setQuota("stale");
-    await picker.select(codex);
-    NodeAssert.equal(picker.getSnapshot().status, "refused");
-    NodeAssert.equal(picker.getSnapshot().committed?.instanceId, claude);
-    NodeAssert.equal(picker.getSnapshot().choices.length, 0);
-    NodeAssert.equal(f.counts().began, 0);
-    f.setQuota("fresh");
-    await picker.refresh();
-    await picker.select(codex);
-    NodeAssert.equal(picker.getSnapshot().status, "ready");
-    NodeAssert.equal(picker.getSnapshot().committed?.instanceId, codex);
-    NodeAssert.equal(f.counts().began, 1);
-  },
-);
+test("picker readback distinguishes lost refusal and lost success and never resubmits", async () => {
+  const f = await fixture();
+  const controller = createCaptainOwnerPickerController(scope, async (path, init) => {
+    const reply = await f.request(path, init);
+    if (init.method === "POST") throw new Error("fixture dropped browser reply");
+    return reply;
+  });
+  const picker = createCaptainPickerSession(controller);
+  await picker.refresh();
+  NodeAssert.equal(picker.getSnapshot().status, "ready");
+  f.setQuota("stale");
+  await picker.select(codex);
+  NodeAssert.equal(picker.getSnapshot().status, "refused");
+  NodeAssert.equal(picker.getSnapshot().committed?.instanceId, claude);
+  NodeAssert.equal(picker.getSnapshot().choices.length, 0);
+  NodeAssert.equal(f.counts().began, 0);
+  f.setQuota("fresh");
+  await picker.refresh();
+  await picker.select(codex);
+  NodeAssert.equal(picker.getSnapshot().status, "ready");
+  NodeAssert.equal(picker.getSnapshot().committed?.instanceId, codex);
+  NodeAssert.equal(f.counts().began, 1);
+});
 
-NodeTest.test("disagreeing canonical route or invalid quota yields no offer", async (t) => {
-  const f = await fixture(t);
+test("disagreeing canonical route or invalid quota yields no offer", async () => {
+  const f = await fixture();
   f.setQuota("wrong-instance");
   NodeAssert.equal((await f.request()).headers.has(CaptainOwnerIntentHeader), false);
   f.setActual({ provider: "codex", instance: codex, generation: 4, model: "other" });
   NodeAssert.deepEqual(await (await f.request()).json(), { scope, status: "unavailable" });
 });
 
-NodeTest.test("a current offer cannot move a root that has since changed generation", async (t) => {
-  const f = await fixture(t);
+test("a current offer cannot move a root that has since changed generation", async () => {
+  const f = await fixture();
   const offer = (await f.request()).headers.get(CaptainOwnerIntentHeader);
   await Effect.runPromise(f.stage.adapter.switchTo("codex"));
   await Effect.runPromise(f.stage.adapter.switchTo("claude"));
