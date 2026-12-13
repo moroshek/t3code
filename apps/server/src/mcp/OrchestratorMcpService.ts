@@ -183,7 +183,9 @@ const THREAD_READ_TRUNCATED_NOTE =
 const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 // Claude Code saves MCP results over ~25k tokens to a file instead of showing them. Bytes, not
 // chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
-const THREAD_READ_RESULT_MAX_BYTES = 30_000;
+const THREAD_READ_TARGET_BYTES = 30_000;
+const THREAD_READ_MAX_BYTES = 50_000;
+const THREAD_READ_ITEM_RESERVE = THREAD_READ_TARGET_BYTES / 2;
 
 const titleGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -1175,14 +1177,18 @@ function threadDetail(
   nowMs: number,
   firstPage: boolean,
 ): OrchestratorMcpThreadDetail {
+  // The link repeats the display title. Bound both before formatting Markdown.
+  const rawTitle = projection.thread.title;
+  const title =
+    rawTitle.length > 1_024 ? rawTitle.slice(0, textPageEnd(rawTitle, 0, 1_024)) + "…" : rawTitle;
   const pendingQuestionRequestIds = liveQuestionRequestIds(projection);
   const backgroundWork = threadBackgroundWork(shell);
   const pendingBackgroundTasks = backgroundWork.pendingBackgroundTasks ?? [];
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
-    title: projection.thread.title,
-    link: threadLinkFor(scope, projection.thread.id, projection.thread.title),
+    title,
+    link: threadLinkFor(scope, projection.thread.id, title),
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
     status: threadStatus(shell),
@@ -1488,20 +1494,12 @@ function timelineItemWithin(
   return longestText(cutTitle(Math.max(titleChars, 0)));
 }
 
-/**
- * The items, read from the end the caller pages toward, whose result fits
- * THREAD_READ_RESULT_MAX_BYTES; `start` is the first kept index. Never empty for a non-empty page.
- */
+/** Keep at least one item, starting at the end the caller pages toward. */
 function timelineItemsWithinBudget(
-  envelope: Omit<OrchestratorMcpThreadReadResult, "items">,
+  budget: number,
   inputs: ReadonlyArray<Parameters<typeof timelineItem>[0]>,
   newestFirst: boolean,
 ): { readonly items: Array<OrchestratorMcpThreadTimelineItem>; readonly start: number } {
-  // An oversized envelope (say, a huge thread title) must not starve items to one char per read.
-  const budget = Math.max(
-    THREAD_READ_RESULT_MAX_BYTES - jsonBytes({ ...envelope, items: [] }),
-    THREAD_READ_RESULT_MAX_BYTES / 2,
-  );
   const items: Array<OrchestratorMcpThreadTimelineItem> = [];
   let bytes = 0;
   for (const input of newestFirst ? inputs.toReversed() : inputs) {
@@ -4028,7 +4026,7 @@ const make = Effect.gen(function* () {
         input.afterPosition === undefined &&
         input.itemId === undefined &&
         (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems);
-      const thread = threadDetail(
+      let thread = threadDetail(
         scope,
         target,
         runCount,
@@ -4038,22 +4036,38 @@ const make = Effect.gen(function* () {
         firstPage,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
-      const recentRuns =
+      let recentRuns =
         effectiveRunLimit === 0
           ? []
           : target.runs
               .toSorted((left, right) => right.ordinal - left.ordinal)
               .slice(0, effectiveRunLimit)
               .map((run) => threadRun(target, run));
-      const { items, start } = timelineItemsWithinBudget(
-        {
+      // Reserve both cursors even when the byte limit itself creates an earlier page.
+      const envelopeBytes = () =>
+        jsonBytes({
           thread,
           recentRuns,
-          nextPosition: null,
+          items: [],
+          nextPosition: Number.MAX_SAFE_INTEGER,
+          earlierPosition: Number.MAX_SAFE_INTEGER,
           hasMore: false,
-          ...(timeline.hasEarlier ? { earlierPosition: 0 } : {}),
           note: THREAD_READ_TRUNCATED_NOTE,
-        },
+        });
+      let overhead = envelopeBytes();
+      if (overhead > THREAD_READ_MAX_BYTES - THREAD_READ_ITEM_RESERVE) {
+        // Drop optional previews before sacrificing timeline progress. Keep counts and IDs intact.
+        const { pullRequests: _previews, ...detail } = thread;
+        thread = detail;
+        recentRuns = [];
+        overhead = envelopeBytes();
+      }
+      const budget = Math.min(
+        THREAD_READ_MAX_BYTES - overhead,
+        Math.max(THREAD_READ_TARGET_BYTES - overhead, THREAD_READ_ITEM_RESERVE),
+      );
+      const { items, start } = timelineItemsWithinBudget(
+        budget,
         timeline.items.map((row) => ({
           row,
           maxChars,
@@ -4062,6 +4076,22 @@ const make = Effect.gen(function* () {
         })),
         newestFirst,
       );
+      const earlierPosition =
+        timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null;
+      const result = {
+        thread,
+        recentRuns,
+        items,
+        nextPosition: items.at(-1)?.position ?? null,
+        hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
+        ...(earlierPosition === null ? {} : { earlierPosition }),
+        ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
+      } satisfies OrchestratorMcpThreadReadResult;
+      // Required metadata (including item IDs) may itself exceed the limit. Never acknowledge
+      // an unreadable page or return partial keys that cannot retrieve the next chunk.
+      if (jsonBytes(result) > THREAD_READ_MAX_BYTES) {
+        return yield* failure("orchestration_error", "Thread metadata exceeds the read limit.");
+      }
       const page = timeline.items.slice(start, start + items.length);
       const returnedRunIds = new Set(
         page.filter((row) => row.sourceThreadId === target.thread.id).map((row) => row.item.runId),
@@ -4113,17 +4143,7 @@ const make = Effect.gen(function* () {
           }
         }
       }
-      const earlierPosition =
-        timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null;
-      return {
-        thread,
-        recentRuns,
-        items,
-        nextPosition: items.at(-1)?.position ?? null,
-        hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
-        ...(earlierPosition === null ? {} : { earlierPosition }),
-        ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
-      } satisfies OrchestratorMcpThreadReadResult;
+      return result;
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);

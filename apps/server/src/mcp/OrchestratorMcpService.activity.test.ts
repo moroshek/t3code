@@ -831,7 +831,35 @@ it("readThread keeps an activity page within an MCP client's output limit and pa
       itemId: rows[0]!.sourceItemId,
       maxCharsPerItem: 50_000,
     });
-    expect(underHugeTitle.items[0]?.text?.length).toBeGreaterThan(1_000);
+    expect(Buffer.byteLength(JSON.stringify(underHugeTitle))).toBeLessThanOrEqual(50_000);
+    expect(underHugeTitle.thread.threadId).toBe(parentThreadId);
+    expect(underHugeTitle.thread.link).toContain(parentThreadId);
+    const first = underHugeTitle.items[0]!;
+    expect(first.itemId).toBe(rows[0]!.sourceItemId);
+    expect(first.text?.length).toBeGreaterThan(1_000);
+    expect(first.nextTextOffset).toBe(first.text?.length);
+    const next = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      view: "activity",
+      itemId: first.itemId,
+      textOffset: first.nextTextOffset!,
+      maxCharsPerItem: 50_000,
+    });
+    expect(Buffer.byteLength(JSON.stringify(next))).toBeLessThanOrEqual(50_000);
+    expect(first.text! + next.items[0]!.text!).toBe(
+      longText.slice(0, next.items[0]!.nextTextOffset!),
+    );
+
+    // A key that cannot fit must never be returned as a plausible but unusable prefix.
+    rows[0]!.sourceItemId = TurnItemId.make("x".repeat(51_000));
+    const error = yield* Effect.flip(
+      service.readThread(makeScope(), {
+        threadId: parentThreadId,
+        view: "activity",
+        itemId: rows[0]!.sourceItemId,
+      }),
+    );
+    expect(error.code).toBe("orchestration_error");
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });
 
