@@ -2,6 +2,7 @@ import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudge
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   type ChatAttachment,
   MessageId,
   type ModelSelection,
@@ -22,6 +23,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -36,15 +38,13 @@ import {
 import { CodexProviderCapabilitiesV2 } from "../Adapters/CodexAdapterV2.ts";
 import { CodexThreadRoleError } from "../../provider/CodexThreadRoles.ts";
 import { AcpProviderCapabilitiesV2 } from "@t3tools/provider-acp/server/adapter";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ProjectStore from "../ProjectStore.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import {
-  CLAUDE_MODEL_SELECTION,
-  CODEX_MODEL_SELECTION,
-  GROK_MODEL_SELECTION,
-} from "./fixtures/shared.ts";
+import { CLAUDE_MODEL_SELECTION, CODEX_MODEL_SELECTION } from "./fixtures/shared.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -54,7 +54,7 @@ const threadId = ThreadId.make("thread:provider-switch");
 const projectId = ProjectId.make("project:provider-switch");
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
-const GROK_DRIVER = ProviderDriverKind.make("acp");
+const ACP_DRIVER = ProviderDriverKind.make("acp");
 
 interface CapturedTurn {
   readonly driver: ProviderDriverKind;
@@ -586,6 +586,28 @@ describe("orchestration v2 provider switching", () => {
         return yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const at = DateTime.formatIso(yield* DateTime.now);
+          yield* (yield* ProjectStore.ProjectStoreV2).apply({
+            aggregateKind: "project",
+            aggregateId: projectId,
+            sequence: 1,
+            occurredAt: at,
+            eventId: EventId.make("unverified-replacement:project"),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.created",
+            payload: {
+              projectId,
+              title: "Replacement workspace",
+              workspaceRoot: cwd,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: at,
+              updatedAt: at,
+            },
+          });
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make("unverified-replacement:create"),
@@ -632,16 +654,19 @@ describe("orchestration v2 provider switching", () => {
           });
         }).pipe(
           Effect.provide(
-            ProviderReplayHarness.layerWithRegistry(
-              {
-                name,
-                runtimePolicyOverride: {
-                  cwd,
-                  approvalPolicy: "never",
-                  sandboxPolicy: { type: "readOnly" },
+            Layer.merge(
+              ProjectStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+              ProviderReplayHarness.layerWithRegistry(
+                {
+                  name,
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
                 },
-              },
-              ProviderAdapterRegistry.layerFromAdapters(adapters),
+                ProviderAdapterRegistry.layerFromAdapters(adapters),
+              ),
             ),
           ),
         );
@@ -661,9 +686,9 @@ describe("orchestration v2 provider switching", () => {
   // regression: #44152 agy lost the trajectory while T3 still held the thread as loaded.
   it.live.each([
     {
-      driver: GROK_DRIVER,
+      driver: ACP_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
-      selection: GROK_MODEL_SELECTION,
+      selection: { instanceId: ProviderInstanceId.make("acp"), model: "default" },
     },
     {
       driver: CODEX_DRIVER,
@@ -743,7 +768,7 @@ describe("orchestration v2 provider switching", () => {
     [
       "an ACP start that rejected the model",
       new ProviderAdapter.ProviderAdapterTurnStartError({
-        driver: GROK_DRIVER,
+        driver: ACP_DRIVER,
         threadId,
         providerThreadId: ProviderThreadId.make("provider-thread:acp-refused-start"),
         runId: RunId.make("run:acp-refused-start"),

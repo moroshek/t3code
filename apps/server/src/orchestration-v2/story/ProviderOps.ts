@@ -33,6 +33,7 @@ interface ResumeThreadCallView extends CallViewBase {
 }
 
 interface ResumeTurnCallView extends CallViewBase {
+  readonly runId: RunId;
   readonly providerThreadId: ProviderThreadId;
 }
 

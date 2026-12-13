@@ -2779,6 +2779,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   pendingRuntimeRequest: Schema.optionalKey(
     OrchestrationV2ThreadShell.fields.pendingRuntimeRequest,
   ),
+  pendingRuntimeRequestCount: OrchestrationV2ThreadShell.fields.pendingRuntimeRequestCount,
   pendingGuestMessageCount: OrchestrationV2ThreadShell.fields.pendingGuestMessageCount,
   latestVisibleMessage: Schema.optionalKey(OrchestrationV2ThreadShell.fields.latestVisibleMessage),
   latestUserMessageAt: Schema.optionalKey(OrchestrationV2ThreadShell.fields.latestUserMessageAt),

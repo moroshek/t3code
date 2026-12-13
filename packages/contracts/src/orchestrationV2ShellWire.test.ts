@@ -499,13 +499,15 @@ describe("compact shell wire codec", () => {
     expect(() => decodeHttp(badIdsWire)).toThrow();
   });
 
-  it("preserves runningSubagentCount (omitted, explicit 0, and > 0) in compact snapshots and sparse patches", () => {
+  it("preserves optional counts (omitted, explicit 0, and > 0) in compact snapshots and sparse patches", () => {
     const omitted = makeFullThreadShell("thread:subagents-omitted");
     const explicitZero = makeFullThreadShell("thread:subagents-zero", {
       runningSubagentCount: 0,
+      pendingRuntimeRequestCount: 0,
     });
     const active = makeFullThreadShell("thread:subagents-active", {
       runningSubagentCount: 3,
+      pendingRuntimeRequestCount: 2,
     });
     const snapshot: OrchestrationV2ShellHttpSnapshot = {
       schemaVersion: 1,
@@ -520,6 +522,9 @@ describe("compact shell wire codec", () => {
     ) as { readonly threads: ReadonlyArray<Record<string, unknown>> };
     expect("runningSubagentCount" in wire.threads[0]!).toBe(false);
     expect(wire.threads[1]?.runningSubagentCount).toBe(0);
+    expect("pendingRuntimeRequestCount" in wire.threads[0]!).toBe(false);
+    expect(wire.threads[1]?.pendingRuntimeRequestCount).toBe(0);
+    expect(wire.threads[2]?.pendingRuntimeRequestCount).toBe(2);
     expect(wire.threads[2]?.runningSubagentCount).toBe(3);
 
     const decoded = decodeHttp(wire);
@@ -528,6 +533,9 @@ describe("compact shell wire codec", () => {
     expect(decoded.threads[2]?.runningSubagentCount).toBe(3);
     expect(decoded).toEqual(snapshot);
 
+    expect(decodePatch({ pendingRuntimeRequestCount: 2 })).toEqual({
+      pendingRuntimeRequestCount: 2,
+    });
     expect(decodePatch({ runningSubagentCount: 2 })).toEqual({ runningSubagentCount: 2 });
     expect(decodePatch({ runningSubagentCount: 0 })).toEqual({ runningSubagentCount: 0 });
 
@@ -536,7 +544,7 @@ describe("compact shell wire codec", () => {
       sequence: 10,
       location: "active",
       threadId: active.id,
-      patch: { runningSubagentCount: 0 },
+      patch: { runningSubagentCount: 0, pendingRuntimeRequestCount: 0 },
     };
     expect(decodeStreamItem(JSON.parse(JSON.stringify(encodeStreamItem(patched))))).toEqual(
       patched,

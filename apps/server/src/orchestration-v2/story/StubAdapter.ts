@@ -79,6 +79,7 @@ export const make = (input: {
   const instanceId = ProviderInstanceId.make(input.key);
   const driver = ProviderDriverKind.make(input.config.driver ?? input.key);
   const capabilities = capabilitiesOf(input.config);
+  let replacements = 0;
   const providerThreadIdOf = (threadId: ThreadId) =>
     ProviderThreadId.make(`provider-thread:${instanceId}:${threadId}`);
 
@@ -115,6 +116,7 @@ export const make = (input: {
         threadId: ThreadId,
         at: DateTime.Utc,
         forkedFrom: OrchestrationV2ProviderThread["forkedFrom"],
+        prefix = forkedFrom === null ? "" : "fork:",
       ): OrchestrationV2ProviderThread => ({
         id: providerThreadIdOf(threadId),
         driver,
@@ -124,7 +126,7 @@ export const make = (input: {
         ownerNodeId: null,
         nativeThreadRef: {
           driver,
-          nativeId: `native:${forkedFrom === null ? "" : "fork:"}${instanceId}:${threadId}`,
+          nativeId: `native:${prefix}${instanceId}:${threadId}`,
           strength: "strong",
         },
         nativeConversationHeadRef: null,
@@ -179,7 +181,15 @@ export const make = (input: {
           lastError: null,
         },
         events: Stream.fromQueue(events),
-        ensureThread: ({ threadId }) => Effect.succeed(newProviderThread(threadId, now, null)),
+        ensureThread: ({ threadId, forceNewNativeThread }) =>
+          Effect.sync(() =>
+            newProviderThread(
+              threadId,
+              now,
+              null,
+              forceNewNativeThread ? `replacement:${++replacements}:` : "",
+            ),
+          ),
         resumeThread: Effect.fn("Story.StubAdapter.resumeThread")(function* ({ providerThread }) {
           if (input.config.scriptResumeThread) {
             yield* calls.suspend("resumeThread", {
@@ -195,7 +205,10 @@ export const make = (input: {
                 turn: ProviderAdapter.ProviderAdapterV2ResumeTurnInput,
               ) {
                 const startedAt = yield* DateTime.now;
-                yield* calls.suspend("resumeTurn", threadOf(turn.providerThread));
+                yield* calls.suspend("resumeTurn", {
+                  ...threadOf(turn.providerThread),
+                  runId: turn.runId,
+                });
                 rememberTurn(turn, startedAt);
               }),
             }
