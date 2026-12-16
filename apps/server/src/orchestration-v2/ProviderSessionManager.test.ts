@@ -232,6 +232,7 @@ interface TestProviderRuntimeState {
   readonly interruptCount: number;
   readonly resumeCount: number;
   readonly unloadedNativeThreadIds: ReadonlyArray<string>;
+  readonly confirmedUnload?: boolean;
   readonly eventQueues: ReadonlyMap<
     string,
     Queue.Queue<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>
@@ -628,11 +629,12 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               interruptCount: current.interruptCount + 1,
             })).pipe(Effect.andThen(options.interruptTurn ?? Effect.void)),
-          unloadThread: ({ providerThread, archive }) =>
+          unloadThread: ({ providerThread, archive, awaitClosed, requireClosed }) =>
             (options.beforeUnload ?? Effect.void).pipe(
               Effect.andThen(
                 Ref.update(state, (current) => ({
                   ...current,
+                  confirmedUnload: awaitClosed === true && requireClosed === true,
                   unloadedNativeThreadIds: [
                     ...current.unloadedNativeThreadIds,
                     providerThread.nativeThreadRef?.nativeId ?? "",
@@ -6168,11 +6170,12 @@ it.effect(
     }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 detaches an idle-unloaded thread so later session updates skip it",
-  () =>
+it.effect.each([false, true])(
+  "ProviderSessionManagerV2 detaches an idle-unloaded thread so later session updates skip it (captain=%s)",
+  (governed) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
+      const finishedThreadId = ThreadId.make("thread-provider-session-manager-idle-detach");
       const effect = Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const eventStore = yield* EventStore.EventStoreV2;
@@ -6180,7 +6183,6 @@ it.effect(
         const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
         const now = yield* DateTime.now;
-        const finishedThreadId = ThreadId.make("thread-provider-session-manager-idle-detach");
         const liveThreadId = ThreadId.make("thread-provider-session-manager-idle-detach-live");
         const providerSessionId = idAllocator.derive.providerSession({
           providerInstanceId: modelSelection.instanceId,
@@ -6252,6 +6254,7 @@ it.effect(
         yield* TestClock.adjust("1 second");
         assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-idle-detach"]);
 
+        assert.equal((yield* Ref.get(state)).confirmedUnload, governed);
         // The pump persists a session update before it publishes it to subscribers.
         const updates = yield* runtime.subscribeEvents!;
         yield* Queue.offer(adapterQueue, {
@@ -6277,7 +6280,14 @@ it.effect(
             state,
             idleTimeoutMs: 1000,
             hasPendingBackgroundWork: Effect.succeed(true),
-          }),
+          }).pipe(
+            Layer.provide(
+              Layer.succeed(
+                ProviderSessionManager.CaptainSessionThread,
+                governed ? finishedThreadId : undefined,
+              ),
+            ),
+          ),
         ),
       );
     }),

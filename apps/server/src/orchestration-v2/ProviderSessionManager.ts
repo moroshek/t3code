@@ -2418,6 +2418,9 @@ export const layerWithOptions = (
                 unloadThread({
                   providerThread: pending.providerThread,
                   archive: archiveThread,
+                  // Otherwise an idle detach could remove the captain's live session
+                  // from the projection before a subsequent switch checks closure.
+                  ...(captain === input.threadId ? { awaitClosed: true, requireClosed: true } : {}),
                 }).pipe(Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS));
               yield* unload(archive).pipe(
                 // A failed or timed-out archive may have left the thread loaded.
