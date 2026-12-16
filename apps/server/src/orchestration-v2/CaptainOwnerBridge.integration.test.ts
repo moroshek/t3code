@@ -99,6 +99,10 @@ async function fixture() {
   let delayedBegin: ReadonlyArray<unknown> | undefined;
   let began = 0;
   let finished = 0;
+  const scanned = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  let reads = 0;
+  let holdReceipt = false;
 
   const sockets = new Set<NodeNet.Socket>();
   const server = NodeNet.createServer({ allowHalfOpen: true }, (socket) => {
@@ -113,8 +117,10 @@ async function fixture() {
       const [op, args] = JSON.parse(wire);
       NodeAssert.deepEqual(args.slice(0, 5), Object.values(origin));
       let value: unknown;
-      if (op === "binding") value = binding;
-      else if (op === "owner_outcome") value = outcomes.get(args[10]) ?? "unknown";
+      if (op === "binding") {
+        value = binding;
+        if (++reads === 2) scanned.resolve();
+      } else if (op === "owner_outcome") value = outcomes.get(args[10]) ?? "unknown";
       else if (op === "owner_seal") {
         value = outcomes.get(args[10]) ?? "no-reservation";
         outcomes.set(args[10], value as "no-reservation" | number);
@@ -142,6 +148,7 @@ async function fixture() {
         NodeAssert.equal(binding.pending, true);
         binding = { ...binding, pending: false };
         finished += 1;
+        published.resolve();
         value = binding.generation;
       }
       socket.end(JSON.stringify({ value }) + "\n");
@@ -192,7 +199,8 @@ async function fixture() {
     isCurrentCredential: () => Effect.succeed(false),
     commandState: ({ generation }) =>
       Effect.sync(() => (receipt === generation ? ("recorded" as const) : ("absent" as const))),
-    hasSwitchReceipt: ({ generation }) => Effect.sync(() => receipts.has(generation)),
+    hasSwitchReceipt: ({ generation }) =>
+      Effect.sync(() => !holdReceipt && receipts.has(generation)),
     apply: (target, selection) =>
       Effect.sync(() => {
         dispatched += 1;
@@ -215,6 +223,12 @@ async function fixture() {
   return {
     stage,
     captain,
+    listener: stage1.bind(captain),
+    scanned: scanned.promise,
+    published: published.promise,
+    holdReceipt(value: boolean) {
+      holdReceipt = value;
+    },
     request: (path = CaptainOwnerPath, init: RequestInit = {}, identity = "synthetic-owner") => {
       const headers = new Headers(init.headers);
       headers.set("authorization", `Bearer ${identity}`);
@@ -400,6 +414,26 @@ it.live(
       );
       NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 1 });
     }),
+);
+
+it.live.each(["dispatch", "restart"] as const)(
+  "private reconciliation publishes a settled receipt after %s without a second begin",
+  (when) =>
+    Effect.gen(function* () {
+      const f = yield* Effect.promise(async () => fixture());
+      if (when === "dispatch") {
+        yield* f.listener.reconcilePending.pipe(Effect.forkScoped);
+        yield* Effect.promise(() => f.scanned);
+      }
+      f.holdReceipt(true);
+      NodeAssert.equal((yield* f.stage.adapter.switchTo("codex")).status, "pending");
+      NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 0 });
+      f.holdReceipt(false);
+      if (when === "restart") yield* f.listener.reconcilePending.pipe(Effect.forkScoped);
+      yield* Effect.promise(() => f.published).pipe(Effect.timeout("5 seconds"));
+      NodeAssert.equal((yield* f.stage.adapter.ownerRead()).status, "active");
+      NodeAssert.deepEqual(f.counts(), { began: 1, dispatched: 1, finished: 1 });
+    }).pipe(Effect.scoped),
 );
 
 it.live(

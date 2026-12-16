@@ -48,7 +48,11 @@ const layerCaptainRoutes = (stage1: ReturnType<typeof makeCaptainStage1>) =>
       if (captainProviderSwitch === undefined) {
         return yield* Effect.die("Captain routes require the canonical captain runtime.");
       }
-      return McpHttpServer.layerCaptainOnly(stage1.bind(captainProviderSwitch));
+      const stage = stage1.bind(captainProviderSwitch);
+      return Layer.merge(
+        McpHttpServer.layerCaptainOnly(stage),
+        Layer.effectDiscard(stage.reconcilePending.pipe(Effect.forkScoped)),
+      );
     }),
   );
 

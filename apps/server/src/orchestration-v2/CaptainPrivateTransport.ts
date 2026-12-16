@@ -3,6 +3,8 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
+import * as Semaphore from "effect/Semaphore";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import {
@@ -243,6 +245,9 @@ export function makeCaptainStage1(input: {
     throw new Error("Captain transport requires separate receipt and controller credentials.");
   }
   const { cp, result } = makePrivateCpClient(input.socketPath);
+  // The owner ingress and the private listener can bind separately to the same seat.
+  const switches = Semaphore.makeUnsafe(1);
+  const changed = Latch.makeUnsafe();
   return {
     config: {
       ...input.config,
@@ -261,7 +266,12 @@ export function makeCaptainStage1(input: {
         cp,
         credential: controllerCredential,
         receiptKey,
-        controller,
+        switches,
+        controller: {
+          readThread: controller.readThread,
+          switchRoute: (...args) =>
+            controller.switchRoute(...args).pipe(Effect.ensuring(changed.open)),
+        },
         selections: input.selections,
         readQuota: input.readQuota,
       });
@@ -269,6 +279,19 @@ export function makeCaptainStage1(input: {
         captain,
         adapter,
         result,
+        // Check once on restart, then only while pending or after a dispatch.
+        // Reconcile reads durable evidence. It never calls begin or reissues a switch.
+        reconcilePending: Effect.gen(function* () {
+          while (true) {
+            yield* changed.close;
+            const state = yield* adapter.reconcile.pipe(Effect.orElseSucceed(() => undefined));
+            if (state === undefined || state?.status === "pending") {
+              yield* Effect.sleep("2 seconds");
+            } else {
+              yield* changed.await;
+            }
+          }
+        }),
         ownerController: {
           origin,
           read: () => Effect.runPromise(adapter.ownerRead()),

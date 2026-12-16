@@ -4,7 +4,7 @@ import type { ModelSelection } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import * as Semaphore from "effect/Semaphore";
+import type * as Semaphore from "effect/Semaphore";
 
 import type { CaptainOwnerAttempt } from "./CaptainOwnerBridge.ts";
 import {
@@ -125,6 +125,7 @@ export function makeCaptainCpAdapter(input: {
   readonly origin: CaptainOrigin;
   readonly credential: Redacted.Redacted<string>;
   readonly controller: Pick<CaptainProviderSwitch, "readThread" | "switchRoute">;
+  readonly switches: Semaphore.Semaphore;
   readonly cp: CaptainCpCalls;
   // These selections and the instance-specific quota source are provisioned on the server.
   readonly selections: Readonly<Record<CaptainRoute["provider"], ModelSelection>>;
@@ -132,8 +133,7 @@ export function makeCaptainCpAdapter(input: {
     route: CaptainRoute,
   ) => Effect.Effect<CaptainQuota | null, CaptainSwitchError>;
 }) {
-  const { origin, credential, controller, cp } = input;
-  const switches = Semaphore.makeUnsafe(1);
+  const { origin, credential, controller, cp, switches } = input;
   const readRoute = () => controller.readThread(credential);
   const quotaFor = Effect.fn("CaptainCpAdapter.quotaFor")(function* (route: CaptainRoute) {
     const quota = yield* input
