@@ -8,6 +8,7 @@ import {
   type ChatAttachment,
   EventId,
   EnvironmentId,
+  IsoDateTime,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -995,6 +996,16 @@ describe("orchestration v2 provider switching", () => {
           });
 
         const expectedId = captainSwitchCommandId(stage1.config, routesToGeneration("codex", 2));
+        const waitForSettledEffects = Effect.fn("ProviderSwitchTest.waitForSettledEffects")(
+          function* (target: ThreadId) {
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+            while (yield* outbox.hasUnsettled(target)) {
+              yield* Effect.sleep("20 millis");
+            }
+          },
+          Effect.timeout("5 seconds"),
+        );
+
         const prepare = Effect.gen(function* () {
           const {
             orchestrator,
@@ -1007,9 +1018,37 @@ describe("orchestration v2 provider switching", () => {
             admitted,
             mcp,
             result,
-            worker,
           } = yield* services(false);
           const sink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const projectTime = IsoDateTime.make(DateTime.formatIso(now));
+          const projectCommandId = CommandId.make("captain-joint:project");
+          yield* sink.commitProjectCommand({
+            commandId: projectCommandId,
+            projectId,
+            commandType: "project.create",
+            acceptedAt: now,
+            event: {
+              eventId: EventId.make("captain-joint:project"),
+              aggregateKind: "project",
+              aggregateId: projectId,
+              commandId: projectCommandId,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "project.created",
+              occurredAt: projectTime,
+              payload: {
+                projectId,
+                title: "Synthetic captain project",
+                workspaceRoot: cwd,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: projectTime,
+                updatedAt: projectTime,
+              },
+            },
+          });
           const seed = ThreadId.make("thread:captain-joint-seed");
           yield* orchestrator.dispatch({
             type: "thread.create",
@@ -1136,7 +1175,7 @@ describe("orchestration v2 provider switching", () => {
 
           yield* Deferred.succeed(claudeRelease, undefined);
           yield* waitForIdle(origin.thread);
-          yield* worker.drain();
+          yield* waitForSettledEffects(origin.thread);
           const sql = yield* SqlClient.SqlClient;
           // Refuse the receipt write inside the real SQLite command transaction.
           yield* sql`CREATE TRIGGER fixture_stop_switch BEFORE UPDATE OF result_sequence ON orchestration_command_receipts
@@ -1144,7 +1183,11 @@ describe("orchestration v2 provider switching", () => {
             BEGIN SELECT RAISE(ABORT, 'fixture pre-commit interruption'); END`;
           const interrupted = yield* Effect.result(adapter.switchTo("codex"));
           assert.equal(interrupted._tag, "Failure");
-          assert.equal((yield* adapter.bindingState()).binding?.pending, true);
+          assert.equal(
+            (yield* adapter.bindingState()).binding?.pending,
+            true,
+            interrupted._tag === "Failure" ? interrupted.failure.reason : undefined,
+          );
           assert.isUndefined(yield* admitted.resolve(oldToken));
           assert.deepEqual(
             yield* sql`SELECT command_id FROM orchestration_command_receipts
@@ -1266,7 +1309,7 @@ describe("orchestration v2 provider switching", () => {
 
           yield* Deferred.succeed(codexRelease, undefined);
           yield* waitForIdle(origin.thread);
-          yield* worker.drain();
+          yield* waitForSettledEffects(origin.thread);
           yield* Ref.set(quota, "AVAILABLE");
           const rollbackId = captainSwitchCommandId(stage1.config, routesToGeneration("claude", 3));
           assert.notEqual(rollbackId, expectedId);
