@@ -100,7 +100,7 @@ function fixture(outcome: "failed" | "ambiguous" | "accepted", hasReceipt = fals
       withLock: (effect) => effect,
       readEffective: Effect.sync(() => actual),
       isCurrentCredential: (id) => Effect.succeed(id === "current-mcp-credential"),
-      hasCommandReceipt: () => Effect.succeed(hasReceipt),
+      commandState: () => Effect.succeed(hasReceipt ? ("recorded" as const) : ("absent" as const)),
       hasSwitchReceipt: () =>
         Effect.sync(() => outcome === "accepted" && dispatches === 1 && settled),
       apply: () =>

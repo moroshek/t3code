@@ -71,15 +71,18 @@ interface Dependencies {
     id: string,
     instance: ProviderInstanceId,
   ) => Effect.Effect<boolean>;
-  readonly hasCommandReceipt: (
+  readonly commandState: (
     route: CaptainGeneration,
-  ) => Effect.Effect<boolean, CaptainSwitchError>;
+    commandId: CommandId,
+  ) => Effect.Effect<"absent" | "rejected-without-effects" | "recorded", CaptainSwitchError>;
   readonly hasSwitchReceipt: (
     route: CaptainGeneration,
+    commandId: CommandId,
   ) => Effect.Effect<boolean, CaptainSwitchError>;
   readonly apply: (
     route: CaptainGeneration,
     selection: ModelSelection,
+    commandId: CommandId,
   ) => Effect.Effect<void, CaptainSwitchError>;
 }
 
@@ -136,15 +139,28 @@ export function makeCaptainProviderSwitch(config: CaptainSwitchConfig, deps: Dep
     Number.isSafeInteger(reservation.generation) &&
     approved(reservation);
 
+  // Retain every rejection for audit. Only a private resume can advance past one,
+  // and only when neither events nor effects exist for that exact command.
+  const currentAttempt = Effect.fn("CaptainProviderSwitch.currentAttempt")(function* (
+    route: CaptainGeneration,
+  ) {
+    const first = captainSwitchCommandId(config, route);
+    for (let retry = 0; ; retry++) {
+      const commandId = retry === 0 ? first : CommandId.make(`${first}:resume:${retry}`);
+      const state = yield* deps.commandState(route, commandId);
+      if (state !== "rejected-without-effects") return { commandId, state, retry };
+    }
+  });
   const prove = (route: CaptainGeneration) =>
     route.generation === config.initial.generation
       ? Effect.succeed(sameRoute(route, config.initial))
       : route.generation > config.initial.generation
-        ? deps.hasSwitchReceipt(route)
+        ? currentAttempt(route).pipe(
+            Effect.flatMap(({ commandId }) => deps.hasSwitchReceipt(route, commandId)),
+          )
         : Effect.succeed(false);
 
-  // Reconcile only persisted evidence. Within this process a failed dispatch is never reissued.
-  let attemptedGeneration: number | undefined;
+  let attemptedCommand: CommandId | undefined;
   const observe = Effect.fn("CaptainProviderSwitch.observe")(
     function* (requireActive: boolean) {
       const reservation = yield* config.readReservation(origin.seat);
@@ -177,25 +193,33 @@ export function makeCaptainProviderSwitch(config: CaptainSwitchConfig, deps: Dep
       expected: CaptainGeneration,
       target: CaptainGeneration,
       selection: ModelSelection,
+      options?: {
+        readonly reserve?: Effect.Effect<number, CaptainSwitchError>;
+        readonly resume?: boolean;
+      },
     ): Effect.Effect<void, CaptainSwitchError> =>
       Effect.suspend(() =>
         authenticated(credential)
           ? deps.withLock(
               Effect.gen(function* () {
-                const reservation = yield* config.readReservation(origin.seat);
+                const reserve = options?.reserve;
+                const current = yield* config.readReservation(origin.seat);
+                const required = reserve === undefined ? target : expected;
+                const attempt = yield* currentAttempt(target);
                 if (
-                  attemptedGeneration === target.generation ||
+                  attemptedCommand === attempt.commandId ||
+                  attempt.state !== "absent" ||
+                  (attempt.retry !== 0 && options?.resume !== true) ||
                   !Number.isSafeInteger(target.generation) ||
                   target.generation !== expected.generation + 1 ||
                   !approved(expected) ||
                   !approved(target) ||
                   target.instance === expected.instance ||
                   selection.instanceId !== target.instance ||
-                  reservation?.phase !== "pending" ||
-                  !bound(reservation) ||
-                  reservation.generation !== target.generation ||
-                  !sameRoute(reservation, target) ||
-                  (yield* deps.hasCommandReceipt(target)) ||
+                  current?.phase !== (reserve === undefined ? "pending" : "active") ||
+                  !bound(current) ||
+                  current.generation !== required.generation ||
+                  !sameRoute(current, required) ||
                   !(yield* prove(expected))
                 ) {
                   return yield* new CaptainSwitchError({ reason: "Switch reservation mismatch." });
@@ -206,8 +230,24 @@ export function makeCaptainProviderSwitch(config: CaptainSwitchConfig, deps: Dep
                     reason: "Captain thread is stale or busy.",
                   });
                 }
-                attemptedGeneration = target.generation;
-                yield* deps.apply(target, selection);
+                // Hold the same lock as message intake through CP begin and local commit.
+                if (reserve !== undefined) {
+                  const generation = yield* reserve;
+                  const pending = yield* config.readReservation(origin.seat);
+                  if (
+                    generation !== target.generation ||
+                    pending?.phase !== "pending" ||
+                    !bound(pending) ||
+                    pending.generation !== target.generation ||
+                    !sameRoute(pending, target)
+                  ) {
+                    return yield* new CaptainSwitchError({
+                      reason: "Switch reservation mismatch.",
+                    });
+                  }
+                }
+                attemptedCommand = attempt.commandId;
+                yield* deps.apply(target, selection, attempt.commandId);
               }),
             )
           : Effect.fail(new CaptainSwitchError({ reason: "Controller authentication required." })),

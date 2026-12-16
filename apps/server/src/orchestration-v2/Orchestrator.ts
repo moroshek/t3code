@@ -218,7 +218,6 @@ import {
   type CaptainSwitchConfig,
   CaptainSwitchError,
   makeCaptainProviderSwitch,
-  captainSwitchCommandId,
   CAPTAIN_SWITCH_COMMAND_PREFIX,
 } from "./CaptainProviderSwitch.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
@@ -16864,6 +16863,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
 
+    // A committed local switch can still be waiting for native closure or CP finish.
+    // Keep new work behind publication, including after a lost begin reply or restart.
+    if (
+      captain !== undefined &&
+      commandThreadId(command) === captainThreadId &&
+      (command.type === "message.dispatch" ||
+        command.type === "queue.resume" ||
+        command.type === "queued-run.start" ||
+        (command.type === "thread.metadata.update" && command.continuation !== undefined))
+    ) {
+      const active = yield* captain.config
+        .readReservation(captain.config.origin.seat)
+        .pipe(Effect.orElseSucceed(() => null));
+      const thread = yield* findThread(captain.config.origin.thread);
+      if (active?.phase !== "active" || active.instance !== thread?.providerInstanceId) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The captain route is awaiting confirmation.",
+        });
+      }
+    }
+
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
     if (limit !== undefined) {
@@ -17240,7 +17262,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
           readEffective: Effect.gen(function* () {
             const threadId = captain.config.origin.thread;
-            const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+            const { thread, runs, providerThreads } = yield* projectionStore.getThreadRecords(
+              threadId,
+              ["runs", "providerThreads"],
+            );
             const { lineage } = thread;
             if (
               thread.id !== threadId ||
@@ -17280,10 +17305,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ) {
               return null;
             }
+            let busy =
+              runs.some((run) => run.status === "queued" || isActiveRun(run)) ||
+              providerThreads.some((thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0) ||
+              (yield* effectOutbox.hasUnsettled(threadId));
+            for (const session of live) {
+              if (busy) break;
+              busy = yield* sessionHasBackgroundWork(session, providerThreads);
+            }
             return {
               instance,
               driver: adapter.driver,
-              busy: runs.some((run) => run.status === "queued" || isActiveRun(run)),
+              busy,
               hasLiveSession: live.length > 0,
               model: thread.modelSelection.model,
             };
@@ -17292,17 +17325,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               () => new CaptainSwitchError({ reason: "Route readback unavailable." }),
             ),
           ),
-          hasCommandReceipt: (route) =>
-            commandReceipts.getByCommandId(captainSwitchCommandId(captain.config, route)).pipe(
-              Effect.map(Option.isSome),
-              Effect.mapError(
-                () => new CaptainSwitchError({ reason: "Switch evidence unavailable." }),
-              ),
+          commandState: Effect.fn("Orchestrator.captainCommandState")(
+            function* (_route, commandId) {
+              const receipt = yield* commandReceipts.getByCommandId(commandId);
+              if (
+                Option.isSome(receipt) &&
+                (receipt.value.status !== "rejected" ||
+                  receipt.value.threadId !== captain.config.origin.thread ||
+                  receipt.value.commandType !== "provider.switch")
+              )
+                return "recorded" as const;
+              if (
+                Option.isSome(
+                  yield* eventSink.readByCommandId({ commandId }).pipe(Stream.runHead),
+                ) ||
+                (yield* effectOutbox.listByCommandId(commandId)).length !== 0
+              )
+                return "recorded" as const;
+              return Option.isNone(receipt)
+                ? ("absent" as const)
+                : ("rejected-without-effects" as const);
+            },
+            Effect.mapError(
+              () => new CaptainSwitchError({ reason: "Switch evidence unavailable." }),
             ),
+          ),
           hasSwitchReceipt: Effect.fn("Orchestrator.captainSwitchReceipt")(
-            function* (route) {
+            function* (route, commandId) {
               const threadId = captain.config.origin.thread;
-              const commandId = captainSwitchCommandId(captain.config, route);
               const receipt = yield* commandReceipts.getByCommandId(commandId);
               if (
                 Option.isNone(receipt) ||
@@ -17354,9 +17404,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           ),
           apply: Effect.fn("Orchestrator.captainProviderSwitch")(
-            function* (route, modelSelection) {
+            function* (_route, modelSelection, commandId) {
               const threadId = captain.config.origin.thread;
-              const commandId = captainSwitchCommandId(captain.config, route);
               const credential = yield* captain.mcpSessions.read(threadId);
               // Revoke before dispatch so even a lost reply cannot leave the old token usable.
               if (credential !== undefined) {

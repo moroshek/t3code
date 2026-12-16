@@ -36,6 +36,7 @@ import {
   captainSwitchCommandId,
   makeCaptainProviderSwitch,
 } from "../CaptainProviderSwitch.ts";
+import * as EffectOutbox from "../EffectOutbox.ts";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as EventSink from "../EventSink.ts";
 import * as Orchestrator from "../Orchestrator.ts";
@@ -826,7 +827,7 @@ describe("captain portability offline test matrix", () => {
   );
 
   it.live(
-    "refuses captain switch while an idle session has detached background work (and documents pre-dispatch attempt consumption)",
+    "holds reservation until native background work drains and recovers only an explicit rejection",
     () =>
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("captain-idle-bg-work");
@@ -903,29 +904,73 @@ describe("captain portability offline test matrix", () => {
           yield* waitForIdle(captainThreadId);
           yield* worker.drain();
 
-          yield* Ref.set(reservation, { ...origin, ...gen2, phase: "pending" });
-          const refused = yield* Effect.result(
-            captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION),
+          const reserve = Ref.set(reservation, { ...origin, ...gen2, phase: "pending" }).pipe(
+            Effect.as(gen2.generation),
           );
-          assert.equal(refused._tag, "Failure");
-          assert.equal(
-            (yield* orchestrator.getThreadProjection(captainThreadId)).thread.providerInstanceId,
-            CLAUDE_MODEL_SELECTION.instanceId,
-          );
-          assert.isNull(yield* captain.readThread(credential));
+          const switchToCodex = captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION, {
+            reserve,
+          });
+          const refused = yield* Effect.flip(switchToCodex);
+          assert.equal(refused.reason, "Captain thread is stale or busy.");
+          assert.equal((yield* Ref.get(reservation)).phase, "active");
+          assert.deepInclude(yield* captain.readThread(credential), { origin, ...gen1 });
 
-          // Pin current Orchestrator.ts readEffective gap: because readEffective.busy does not
-          // probe sessionHasBackgroundWork, switchRoute sets attemptedGeneration=2 before
-          // dispatchWithReceiptEffect rejects provider.switch, so same-process retry is blocked
-          // even after background work finishes (unlike active-run busy refusal).
           yield* Ref.set(claudeBackgroundWork, false);
-          const sameProcessRetry = yield* Effect.result(
-            captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION),
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          yield* outbox.enqueue([
+            {
+              id: "effect:captain-outstanding",
+              commandId: CommandId.make("captain-outstanding"),
+              threadId: captainThreadId,
+              request: {
+                type: "provider-session.detach",
+                providerSessionId: ProviderSessionId.make("session:captain-outstanding"),
+              },
+            },
+          ]);
+          assert.equal(
+            (yield* Effect.flip(switchToCodex)).reason,
+            "Captain thread is stale or busy.",
           );
-          assert.equal(sameProcessRetry._tag, "Failure");
-          if (sameProcessRetry._tag === "Failure") {
-            assert.equal(sameProcessRetry.failure.reason, "Switch reservation mismatch.");
-          }
+          assert.equal((yield* Ref.get(reservation)).phase, "active");
+          yield* outbox.cancelUnsettled({
+            threadId: captainThreadId,
+            effectTypes: ["provider-session.detach"],
+            reason: "fixture settled",
+          });
+          // Simulate background work arriving *during* begin. Dispatch must reject
+          // rather than kill it, and subsequent settlement cannot invent a success.
+          const raced = yield* Effect.flip(
+            captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION, {
+              reserve: reserve.pipe(Effect.tap(() => Ref.set(claudeBackgroundWork, true))),
+            }),
+          );
+          assert.equal(raced.reason, "Switch dispatch unavailable.");
+          yield* Effect.flip(
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("matrix-bg:premature"),
+              threadId: captainThreadId,
+              messageId: MessageId.make("matrix-bg:premature"),
+              createdBy: "user",
+              creationSource: "web",
+              text: "Should not start while pending",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            }),
+          );
+          assert.equal((yield* Ref.get(reservation)).phase, "pending");
+          assert.isNull(yield* captain.readThread(credential));
+          yield* Ref.set(claudeBackgroundWork, false);
+          yield* Effect.flip(captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION));
+          yield* captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION, {
+            resume: true,
+          });
+          yield* worker.drain();
+          assert.deepInclude(yield* captain.readThread(credential), { origin, ...gen2 });
+          yield* Effect.flip(
+            captain.switchRoute(credential, gen1, gen2, CODEX_MODEL_SELECTION, { resume: true }),
+          );
         }).pipe(
           Effect.provide(
             ProviderReplayHarness.layerWithRegistry(
@@ -1263,7 +1308,7 @@ describe("captain portability offline test matrix", () => {
               model: "gemini-4-neon",
             }),
             isCurrentCredential: () => Effect.succeed(true),
-            hasCommandReceipt: () => Effect.succeed(false),
+            commandState: () => Effect.succeed("absent" as const),
             hasSwitchReceipt: () => Effect.succeed(false),
             apply: () =>
               Effect.sync(() => {

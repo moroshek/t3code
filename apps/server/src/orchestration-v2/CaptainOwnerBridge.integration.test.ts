@@ -190,7 +190,8 @@ async function fixture() {
       hasLiveSession: false,
     })),
     isCurrentCredential: () => Effect.succeed(false),
-    hasCommandReceipt: ({ generation }) => Effect.sync(() => receipt === generation),
+    commandState: ({ generation }) =>
+      Effect.sync(() => (receipt === generation ? ("recorded" as const) : ("absent" as const))),
     hasSwitchReceipt: ({ generation }) => Effect.sync(() => receipts.has(generation)),
     apply: (target, selection) =>
       Effect.sync(() => {

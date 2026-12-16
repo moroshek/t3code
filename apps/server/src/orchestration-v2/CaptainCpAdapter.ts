@@ -186,6 +186,7 @@ export function makeCaptainCpAdapter(input: {
         },
         binding,
         input.selections[binding.provider],
+        { resume: true },
       );
       return yield* finish(binding, yield* readRoute());
     }),
@@ -248,13 +249,10 @@ export function makeCaptainCpAdapter(input: {
         if (quota?.state !== "AVAILABLE") {
           return yield* new CaptainSwitchError({ reason: "Target captain quota is unavailable." });
         }
-        const generation = yield* reserve(binding, target, quota);
-        if (generation !== binding.generation + 1) {
-          return yield* new CaptainSwitchError({
-            reason: "Unexpected reserved captain generation.",
-          });
-        }
-        yield* controller.switchRoute(credential, binding, { ...target, generation }, selection);
+        const generation = binding.generation + 1;
+        yield* controller.switchRoute(credential, binding, { ...target, generation }, selection, {
+          reserve: reserve(binding, target, quota),
+        });
         return yield* finish({ ...target, generation, pending: true }, yield* readRoute());
       }),
     );
