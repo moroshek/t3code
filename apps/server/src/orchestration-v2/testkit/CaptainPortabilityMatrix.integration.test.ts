@@ -926,6 +926,7 @@ describe("captain portability offline test matrix", () => {
           yield* outbox.enqueue([
             {
               id: "effect:captain-outstanding",
+              availableAt: DateTime.add(yield* DateTime.now, { hours: 1 }),
               commandId: CommandId.make("captain-outstanding"),
               threadId: captainThreadId,
               request: {
