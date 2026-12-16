@@ -19,7 +19,7 @@ import {
 
 export type CaptainAcquisition =
   | { readonly verb: "claim"; readonly taskId: string; readonly expectedRevision?: number }
-  | { readonly verb: "pull" };
+  | { readonly verb: "pull"; readonly clientRequestId: string };
 
 export interface CaptainBinding extends CaptainGeneration {
   readonly pending: boolean;
@@ -98,7 +98,30 @@ export const captainReservationReader =
           ),
         );
 
+// CP retains the inbox ID, first snapshot and result under this UUID. Scope it to
+// the enrollment so a retry survives both credential rotation and a provider switch.
+function pullRequestKey(origin: CaptainOrigin, receiptKey: Redacted.Redacted<string>, id: string) {
+  const bytes = NodeCrypto.createHmac("sha256", Redacted.value(receiptKey))
+    .update(
+      JSON.stringify([
+        "t3-captain-pull-v1",
+        origin.seat,
+        origin.enrollment,
+        origin.environment,
+        origin.thread,
+        origin.parent,
+        id,
+      ]),
+    )
+    .digest();
+  // UUIDv8 with the RFC variant. PostgreSQL accepts the compact hex form.
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  return bytes.toString("hex", 0, 16);
+}
+
 export function makeCaptainCpAdapter(input: {
+  readonly receiptKey: Redacted.Redacted<string>;
   readonly origin: CaptainOrigin;
   readonly credential: Redacted.Redacted<string>;
   readonly controller: Pick<CaptainProviderSwitch, "readThread" | "switchRoute">;
@@ -302,8 +325,12 @@ export function makeCaptainCpAdapter(input: {
               ? {}
               : { expectedRevision: request.expectedRevision }),
           }
-        : { verb: "pull" };
-    return cp.submit(snapshot, NodeCrypto.randomUUID(), parameters);
+        : { verb: "pull", clientRequestId: request.clientRequestId };
+    const key =
+      request.verb === "claim"
+        ? NodeCrypto.randomUUID()
+        : pullRequestKey(origin, input.receiptKey, request.clientRequestId);
+    return cp.submit(snapshot, key, parameters);
   });
 
   const callOwnerAttempt = (

@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpClientRequestId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
@@ -36,12 +36,13 @@ const Claim = Tool.make("t3_cp_captain_claim", {
 
 const Pull = Tool.make("t3_cp_captain_pull", {
   ...common,
-  description: "Claim the next eligible control-plane task as the enrolled captain.",
-  parameters: Schema.Record(Schema.String, Schema.Never),
+  description:
+    "Claim the next eligible control-plane task as the enrolled captain. Use a unique clientRequestId for each new pull. Reuse it after a lost reply or timeout to recover the original result.",
+  parameters: Schema.Struct({ clientRequestId: OrchestratorMcpClientRequestId }),
 })
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -69,6 +70,8 @@ export function layerCaptainAcquisitionHandlers(stage: CaptainStage1["mcp"]) {
           : { expectedRevision: params.expectedRevision }),
       }),
     ),
-    t3_cp_captain_pull: McpToolAccess.actsAsCaller(() => acquire({ verb: "pull" })),
+    t3_cp_captain_pull: McpToolAccess.actsAsCaller(({ clientRequestId }) =>
+      acquire({ verb: "pull", clientRequestId }),
+    ),
   });
 }

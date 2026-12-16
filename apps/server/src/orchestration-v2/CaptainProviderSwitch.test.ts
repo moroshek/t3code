@@ -11,6 +11,7 @@ import * as Redacted from "effect/Redacted";
 
 import { dispatchCaptainClaim } from "../mcp/CaptainClaimDispatch.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
+import { makeCaptainCpAdapter, type CaptainCpCalls } from "./CaptainCpAdapter.ts";
 import { makeCaptainStage1 } from "./CaptainPrivateTransport.ts";
 import { CaptainSwitchError, makeCaptainProviderSwitch } from "./CaptainProviderSwitch.ts";
 
@@ -230,5 +231,59 @@ it.effect(
       NodeAssert.equal(result.taskId, "fixture-task");
       NodeAssert.deepEqual(result.context.origin, origin);
       NodeAssert.equal(result.context.callerObservation?.generation, target.generation);
+    }),
+);
+
+it.effect(
+  "recovers a committed pull after lost replies and restart without consuming a second task",
+  () =>
+    Effect.gen(function* () {
+      const inbox = new Map<string, string>();
+      const tasks = ["first", "second"];
+      const cp: CaptainCpCalls = {
+        bindingState: () => Effect.succeed({ ...initial, pending: false }),
+        begin: () => Effect.die("unexpected switch"),
+        finish: () => Effect.die("unexpected finish"),
+        submit: (_snapshot, key) =>
+          Effect.sync(() => {
+            // A committed CP submission retains its inbox UUID and the resulting claim.
+            const existing = inbox.get(key);
+            if (existing !== undefined) return existing;
+            const id = "inbox-" + tasks.shift();
+            inbox.set(key, id);
+            return id;
+          }),
+      };
+      const recover = (clientRequestId: string, enrollment: string = origin.enrollment) => {
+        const root = { ...origin, enrollment };
+        const observation = { ...initial, origin: root, observed_at: "1970-01-01T00:00:00.000Z" };
+        const adapter = makeCaptainCpAdapter({
+          origin: root,
+          credential,
+          receiptKey: Redacted.make("synthetic-stable-receipt"),
+          controller: {
+            readThread: () => Effect.succeed(observation),
+            switchRoute: () => Effect.die("unexpected switch"),
+          },
+          cp,
+          selections: { claude: { instanceId: initial.instance, model: "fake" }, codex: selection },
+          readQuota: (route) =>
+            Effect.succeed({ ...route, observedAt: observation.observed_at, state: "AVAILABLE" }),
+        });
+        return adapter
+          .prepareAcquisition(
+            { origin: root, callerObservation: observation },
+            { verb: "pull", clientRequestId },
+          )
+          .pipe(Effect.flatten);
+      };
+      yield* recover("pull-one").pipe(Effect.asVoid);
+      NodeAssert.equal(yield* recover("pull-one"), "inbox-first");
+      NodeAssert.equal(inbox.size, 1);
+      NodeAssert.deepEqual(tasks, ["second"]);
+      NodeAssert.equal(yield* recover("pull-two"), "inbox-second");
+      NodeAssert.equal(inbox.size, 2);
+      tasks.push("different-enrollment");
+      NodeAssert.equal(yield* recover("pull-one", "replacement"), "inbox-different-enrollment");
     }),
 );

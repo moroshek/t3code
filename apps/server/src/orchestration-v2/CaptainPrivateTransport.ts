@@ -260,6 +260,7 @@ export function makeCaptainStage1(input: {
         origin,
         cp,
         credential: controllerCredential,
+        receiptKey,
         controller,
         selections: input.selections,
         readQuota: input.readQuota,

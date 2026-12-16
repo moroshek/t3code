@@ -1108,7 +1108,12 @@ describe("orchestration v2 provider switching", () => {
           );
           assert.equal(prior.outcome, "CLAIMED");
           assert.isString(prior.claim_id);
-          const forged = yield* client.call("t3_cp_captain_pull", { generation: 1 });
+          const missingId = yield* client.call("t3_cp_captain_pull", {});
+          assert.isTrue(missingId.result?.isError ?? !!missingId.error);
+          const forged = yield* client.call("t3_cp_captain_pull", {
+            clientRequestId: "forged",
+            generation: 1,
+          });
           assert.include(JSON.stringify(forged.result ?? forged.error), "Unknown argument");
           const wrongRevision = yield* client.call("t3_cp_captain_claim", {
             taskId: data.tasks.claude,
@@ -1244,7 +1249,8 @@ describe("orchestration v2 provider switching", () => {
               claim_term: 1,
             });
           }
-          const pullResponse = yield* codexMcp.call("t3_cp_captain_pull", {});
+          const pullRequest = { clientRequestId: "captain-joint-pull" };
+          const pullResponse = yield* codexMcp.call("t3_cp_captain_pull", pullRequest);
           const pulled = yield* decodeCaptainResult(
             pullResponse.result?.structuredContent ??
               JSON.parse(pullResponse.result!.content[0]!.text),
@@ -1305,6 +1311,10 @@ describe("orchestration v2 provider switching", () => {
             assert.isUndefined(yield* admitted.resolve(priorPhase.oldToken));
           }
           const claudeCaller = yield* scope(yield* token());
+          const replay = yield* result(
+            yield* yield* dispatch(claudeCaller, { verb: "pull", ...pullRequest }),
+          );
+          assert.deepEqual(replay, pulled);
           const final = yield* result(
             yield* yield* dispatch(claudeCaller, claim(data.tasks.claude)),
           );
