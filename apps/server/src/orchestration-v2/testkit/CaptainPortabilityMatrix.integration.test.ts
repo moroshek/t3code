@@ -447,6 +447,7 @@ describe("captain portability offline test matrix", () => {
         const slug = name.replaceAll(/[^a-z0-9]+/g, "-");
         const cwd = yield* checkpointWorkspace(`captain-matrix-${slug}`);
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const nativeThreadGeneration = yield* Ref.make(0);
         const captainThreadId = ThreadId.make(`thread:captain-matrix:${slug}`);
         const seedThreadId = ThreadId.make(`thread:captain-matrix-seed:${slug}`);
         const projectId = ProjectId.make(`project:captain-matrix:${slug}`);
@@ -484,6 +485,7 @@ describe("captain portability offline test matrix", () => {
             capabilities: ClaudeProviderCapabilitiesV2,
             modelSelection: CLAUDE_MODEL_SELECTION,
             capturedTurns,
+            nativeThreadGeneration,
             responseByRunOrdinal: {
               1: "VISIBLE_GEN1_FROM_CLAUDE",
               2: "VISIBLE_GEN2_FROM_CLAUDE",
@@ -500,6 +502,7 @@ describe("captain portability offline test matrix", () => {
             capabilities: CodexProviderCapabilitiesV2,
             modelSelection: CODEX_MODEL_SELECTION,
             capturedTurns,
+            nativeThreadGeneration,
             responseByRunOrdinal: {
               1: "VISIBLE_GEN1_FROM_CODEX",
               2: "VISIBLE_GEN2_FROM_CODEX",
@@ -594,6 +597,7 @@ describe("captain portability offline test matrix", () => {
           // Distinct native conversations across provider switch boundary.
           assert.notEqual(turns[0]!.nativeThreadId, turns[1]!.nativeThreadId);
           assert.notEqual(turns[1]!.nativeThreadId, turns[2]!.nativeThreadId);
+          assert.notEqual(turns[0]!.nativeThreadId, turns[2]!.nativeThreadId);
 
           const expectedVisibleGen1 =
             firstProvider === "claude" ? "VISIBLE_GEN1_FROM_CLAUDE" : "VISIBLE_GEN1_FROM_CODEX";
@@ -611,6 +615,8 @@ describe("captain portability offline test matrix", () => {
           assert.include(turns[1]!.text, expectedVisibleGen1);
           assert.notInclude(turns[1]!.text, expectedPrivateGen1);
           assert.include(turns[2]!.text, expectedVisibleGen2);
+          assert.include(turns[2]!.text, expectedVisibleGen1);
+          assert.notInclude(turns[2]!.text, expectedPrivateGen1);
           assert.notInclude(turns[2]!.text, expectedPrivateGen2);
         }).pipe(
           Effect.provide(
