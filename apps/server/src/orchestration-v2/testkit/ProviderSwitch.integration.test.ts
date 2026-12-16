@@ -764,6 +764,7 @@ describe("orchestration v2 provider switching", () => {
             capabilities: CodexProviderCapabilitiesV2,
             modelSelection: selections.codex,
             responseByRunOrdinal: { 1: "Codex fixture" },
+            unloadThread: () => Effect.void,
             holdRunOrdinal: 2,
             holdFirstTurn: codexReady,
             releaseFirstTurn: codexRelease,
@@ -1406,6 +1407,8 @@ describe("orchestration v2 provider switching", () => {
             }
         >({ ...origin, ...initial, phase: "active" });
         const pauseRead = yield* Ref.make(false);
+        const unloading = yield* Deferred.make<void>();
+        const closed = yield* Deferred.make<void>();
         const adapters = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
             instanceId: initial.instance,
@@ -1421,6 +1424,13 @@ describe("orchestration v2 provider switching", () => {
             capabilities: CodexProviderCapabilitiesV2,
             modelSelection: CODEX_MODEL_SELECTION,
             responseByRunOrdinal: { 2: "Codex response" },
+            unloadThread: ({ awaitClosed, requireClosed }) =>
+              Effect.gen(function* () {
+                assert.isTrue(awaitClosed);
+                assert.isTrue(requireClosed);
+                yield* Deferred.succeed(unloading, undefined);
+                yield* Deferred.await(closed);
+              }),
             capturedTurns,
           }),
         ]);
@@ -1532,8 +1542,35 @@ describe("orchestration v2 provider switching", () => {
 
           yield* Ref.set(reservation, { ...origin, ...rollback, phase: "pending" });
           yield* captain.switchRoute(credential, codex, rollback, CLAUDE_MODEL_SELECTION);
-          yield* worker.drain();
+          yield* Deferred.await(unloading).pipe(Effect.timeout("5 seconds"));
+          assert.isNull(yield* captain.readThread(credential));
+          yield* Effect.flip(send("before closure"));
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const rollbackId = captainSwitchCommandId(
+            {
+              origin,
+              receiptKey: Redacted.make("synthetic-fixture-receipt-key"),
+            },
+            rollback,
+          );
+          const detaches = yield* outbox.listByCommandId(rollbackId);
+          assert.lengthOf(detaches, 1);
+          const detach = detaches[0]!;
+          assert.equal(detach.status, "running");
+          yield* Deferred.succeed(closed, undefined);
+          yield* outbox.awaitSettled(detach.id).pipe(Effect.timeout("5 seconds"));
           assert.deepInclude(yield* captain.readThread(credential), { origin, ...rollback });
+          // A fresh worker without an attached session cannot infer closure by replaying detach.
+          if (detach.request.type !== "provider-session.detach")
+            return yield* Effect.die("missing detach");
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          yield* Effect.flip(
+            sessions.detach({
+              threadId,
+              providerSessionId: detach.request.providerSessionId,
+              requireClosed: true,
+            }),
+          );
           yield* Ref.set(reservation, { ...origin, ...rollback, phase: "active" });
           yield* send("wake after rollback");
           yield* waitForIdle(threadId);

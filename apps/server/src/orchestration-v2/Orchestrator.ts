@@ -6071,6 +6071,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                           : command.type === "thread.tool-overrides.set"
                             ? "Tools changed."
                             : "Provider or model selection changed.",
+                ...(command.type === "provider.switch" && command.threadId === captainThreadId
+                  ? { requireClosed: true }
+                  : {}),
                 // Terminal detaches revoke MCP credentials; reattachments need other detach reasons to preserve them.
                 ...(command.type === "thread.archive" ? { revokeMcpCredential: true } : {}),
               },
@@ -17394,6 +17397,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 detaches.every(
                   (effect) =>
                     detachIds.has(effect.id) &&
+                    effect.request.type === "provider-session.detach" &&
+                    effect.request.requireClosed === true &&
                     effect.threadId === threadId &&
                     effect.status === "succeeded",
                 )

@@ -8229,7 +8229,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         /** Completes once the native thread is unloaded; Codex refuses a resume until then. */
         const unsubscribeNativeThread = Effect.fn("CodexAdapterV2.unsubscribeNativeThread")(
-          function* (nativeThreadId: string) {
+          function* (nativeThreadId: string, requireClosed = false) {
             // A resume may already wait on the pending entry; replacing it would strand that wait.
             const pending = threadClosings.get(nativeThreadId);
             const closing = pending ?? Deferred.makeUnsafe<void>();
@@ -8237,7 +8237,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const { status } = yield* client.request("thread/unsubscribe", {
               threadId: nativeThreadId,
             });
-            if (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) {
+            if (
+              status === "notLoaded" ||
+              (status === "notSubscribed" && pending === undefined && !requireClosed)
+            ) {
               if (threadClosings.get(nativeThreadId) === closing) {
                 threadClosings.delete(nativeThreadId);
               }
@@ -9019,7 +9022,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
                 pinnedStdioMcpServers.delete(nativeThreadId);
               } else {
-                const closing = yield* unsubscribeNativeThread(nativeThreadId);
+                const closing = yield* unsubscribeNativeThread(
+                  nativeThreadId,
+                  unloadInput.requireClosed,
+                );
                 if (unloadInput.awaitClosed === true) yield* Deferred.await(closing);
               }
               // No turn/completed arrives for an unloaded thread, so a Stop Codex never

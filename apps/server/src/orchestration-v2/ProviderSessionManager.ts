@@ -291,6 +291,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly threadId: ThreadId;
     readonly detail?: string;
     readonly revokeMcpCredential?: boolean;
+    readonly requireClosed?: boolean;
     readonly handoffProviderThread?: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderSessionManagerV2Error>;
   /**
@@ -1654,6 +1655,7 @@ export const layerWithOptions = (
       });
 
       const releaseEntry = (input: {
+        readonly requireClosed?: boolean;
         readonly providerSessionId: ProviderSessionId;
         readonly reason: ProviderSessionReleaseReason;
         readonly detail?: string;
@@ -1669,7 +1671,10 @@ export const layerWithOptions = (
           removeLiveEntry(input),
           ([entry, releasedAt]) =>
             Option.match(entry, {
-              onNone: () => Effect.void,
+              onNone: () =>
+                input.requireClosed
+                  ? Effect.fail("Captain session disappeared before closure.")
+                  : Effect.void,
               onSome: (entry) =>
                 Effect.gen(function* () {
                   const detachedThread =
@@ -1724,6 +1729,9 @@ export const layerWithOptions = (
                   if (Exit.isFailure(recorded)) {
                     yield* retryReleaseRecords(records);
                     return yield* recorded;
+                  }
+                  if (input.requireClosed && Option.isNone(closeExit)) {
+                    return yield* Effect.fail("Captain session closure timed out.");
                   }
                   if (Option.isSome(closeExit) && Exit.isFailure(closeExit.value)) {
                     return yield* Effect.failCause(closeExit.value.cause);
@@ -3704,6 +3712,9 @@ export const layerWithOptions = (
           function* (input) {
             const key = sessionKey(input.providerSessionId);
             const currentEntry = (yield* Ref.get(sessions)).get(key);
+            if (input.requireClosed && !currentEntry?.attachedThreadIds.has(input.threadId)) {
+              return yield* Effect.fail("No live captain session to confirm closure.");
+            }
             let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
             if (currentEntry?.supportsMultipleProviderThreads === true) {
               const projection = yield* Effect.option(
@@ -3747,6 +3758,35 @@ export const layerWithOptions = (
                 );
               }
             }
+            if (input.requireClosed && currentEntry?.supportsMultipleProviderThreads) {
+              // Retain the attachment until the old provider acknowledges every native
+              // thread. Missing state after process loss is not evidence of closure.
+              const owned = detachedProviderThreads.filter(
+                (thread) => (thread.appThreadId ?? input.threadId) === input.threadId,
+              );
+              const unload = currentEntry.exposedRuntime.unloadThread;
+              if (
+                !unload ||
+                owned.length === 0 ||
+                owned.some((thread) => !thread.nativeThreadRef)
+              ) {
+                return yield* Effect.fail("Cannot identify captain native threads for closure.");
+              }
+              yield* threadAttachment.withLock(
+                threadAttachmentKey(input),
+                Effect.forEach(
+                  owned,
+                  (providerThread) =>
+                    unload({ providerThread, awaitClosed: true, requireClosed: true }).pipe(
+                      Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                    ),
+                  { discard: true },
+                ),
+              );
+              detachedProviderThreads = detachedProviderThreads.filter(
+                (thread) => !owned.includes(thread),
+              );
+            }
             const handoff = input.handoffProviderThread;
             // Keep the source attached until it confirms release so a retry can still find it.
             if (handoff?.nativeThreadRef != null) {
@@ -3766,7 +3806,11 @@ export const layerWithOptions = (
             }
             const detachResult = yield* Ref.modify(sessions, (current) => {
               const entry = current.get(key);
-              if (entry === undefined || !entry.attachedThreadIds.has(input.threadId)) {
+              if (
+                entry === undefined ||
+                !entry.attachedThreadIds.has(input.threadId) ||
+                (input.requireClosed && entry.runtime !== currentEntry?.runtime)
+              ) {
                 return [
                   Option.none<{
                     readonly entry: LiveSessionEntry;
@@ -3826,9 +3870,18 @@ export const layerWithOptions = (
               yield* clearMcpSession(input.threadId);
             }
             if (Option.isNone(detachResult)) {
+              if (input.requireClosed)
+                return yield* Effect.fail("Captain session changed during closure.");
               return;
             }
             const detached = detachResult.value.entry;
+            if (
+              input.requireClosed &&
+              !detached.supportsMultipleProviderThreads &&
+              detached.attachedThreadIds.size !== 0
+            ) {
+              return yield* Effect.fail("Captain session is still attached.");
+            }
             if (
               detached.attachedThreadIds.size === 0 &&
               !detached.supportsMultipleProviderThreads
@@ -3838,6 +3891,7 @@ export const layerWithOptions = (
                 reason: "manual_shutdown",
                 ...(input.detail === undefined ? {} : { detail: input.detail }),
                 detachedThreadId: input.threadId,
+                ...(input.requireClosed ? { requireClosed: true } : {}),
               });
               return;
             }

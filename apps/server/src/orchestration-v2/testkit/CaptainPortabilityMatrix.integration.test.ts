@@ -129,6 +129,7 @@ function makePortabilityAdapter(input: {
           providerSessionId: sessionInput.providerSessionId,
           providerSession,
           events: Stream.fromPubSub(events),
+          unloadThread: () => Effect.void,
           ...(input.backgroundWork === undefined
             ? {}
             : {

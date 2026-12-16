@@ -8559,9 +8559,22 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
-    { name: "waits for an idle unsubscribe's native close", subscribed: true },
-    { name: "discards a close waiter when the thread was already unsubscribed", subscribed: false },
-  ])("$name", ({ subscribed }) =>
+    {
+      name: "waits for an idle unsubscribe's native close",
+      subscribed: true,
+      requireClosed: false,
+    },
+    {
+      name: "discards a close waiter when the thread was already unsubscribed",
+      subscribed: false,
+      requireClosed: false,
+    },
+    {
+      name: "requires native close for a captain even when not subscribed",
+      subscribed: false,
+      requireClosed: true,
+    },
+  ])("$name", ({ subscribed, requireClosed }) =>
     Effect.gen(function* () {
       const beforeClose = yield* Deferred.make<void>();
       const releaseClose = yield* Deferred.make<void>();
@@ -8586,7 +8599,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ...backgroundTerminalLive(4),
             ...unsubscribe(5, subscribed ? "unsubscribed" : "notSubscribed"),
             ...unsubscribe(6, "notSubscribed"),
-            ...(subscribed
+            ...(subscribed || requireClosed
               ? [
                   {
                     type: "emit_inbound" as const,
@@ -8622,8 +8635,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const handoffUnload = unload({
         providerThread: harness.providerThread,
         awaitClosed: true,
+        requireClosed,
       });
-      if (!subscribed) {
+      if (!subscribed && !requireClosed) {
         yield* handoffUnload;
         return;
       }
