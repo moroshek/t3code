@@ -1007,6 +1007,7 @@ describe("orchestration v2 provider switching", () => {
             admitted,
             mcp,
             result,
+            worker,
           } = yield* services(false);
           const sink = yield* EventSink.EventSinkV2;
           const seed = ThreadId.make("thread:captain-joint-seed");
@@ -1135,6 +1136,7 @@ describe("orchestration v2 provider switching", () => {
 
           yield* Deferred.succeed(claudeRelease, undefined);
           yield* waitForIdle(origin.thread);
+          yield* worker.drain();
           const sql = yield* SqlClient.SqlClient;
           // Refuse the receipt write inside the real SQLite command transaction.
           yield* sql`CREATE TRIGGER fixture_stop_switch BEFORE UPDATE OF result_sequence ON orchestration_command_receipts
