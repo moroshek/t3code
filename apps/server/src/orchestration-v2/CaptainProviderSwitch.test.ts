@@ -7,6 +7,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 import * as Redacted from "effect/Redacted";
 
 import { dispatchCaptainClaim } from "../mcp/CaptainClaimDispatch.ts";
@@ -261,6 +262,7 @@ it.effect(
           origin: root,
           credential,
           receiptKey: Redacted.make("synthetic-stable-receipt"),
+          switches: Semaphore.makeUnsafe(1),
           controller: {
             readThread: () => Effect.succeed(observation),
             switchRoute: () => Effect.die("unexpected switch"),
